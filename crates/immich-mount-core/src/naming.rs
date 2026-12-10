@@ -118,9 +118,29 @@ pub struct NameRequest {
 pub enum CounterStyle {
     /// `IMG_0001-1.JPG`, a folder `Anna-1`: the counter starts at 1.
     Dash,
-    /// `IMG_0001 (2).JPG`, a folder `Anna (2)`: the counter starts at 2, and its form stays apart from numbers a name
-    /// carries itself.
-    Parenthesised,
+    /// `beach_b.jpg`, `beach_c.jpg`, ... `beach_z.jpg`, `beach_ba.jpg`, a folder `trip_b`: letters from the second entry
+    /// on (counter 2 is `b`), no digit, no space, so a number in a name can mean something else (a stack member).
+    Letters,
+}
+
+/// Counter 2 as `b`, 26 as `z`, 27 as `ba`: the counter minus one in base 26, with the letters as digits.
+fn counter_letters(counter: u32) -> String {
+    let mut value = counter.saturating_sub(1).max(1);
+    let mut letters = Vec::new();
+    while value > 0 {
+        letters.push(b'a' + (value % 26) as u8);
+        value /= 26;
+    }
+    letters.reverse();
+    String::from_utf8(letters).expect("ASCII letters")
+}
+
+/// The counter `counter_letters` wrote; `None` for anything else (`a`, a leading `a`, other characters).
+fn letters_counter(letters: &str) -> Option<u32> {
+    if letters.is_empty() || letters.starts_with('a') || !letters.bytes().all(|letter| letter.is_ascii_lowercase()) {
+        return None;
+    }
+    letters.bytes().try_fold(0u32, |value, letter| value.checked_mul(26)?.checked_add(u32::from(letter - b'a')))?.checked_add(1)
 }
 
 /// Assign every entry in one folder a unique name, with `-1`, `-2` counters.
@@ -151,7 +171,7 @@ pub fn assign_names_styled(requests: &[NameRequest], remembered: &HashMap<String
 
     for request in newcomers {
         let name = if taken.contains(&clash_key(&request.base)) {
-            let first = if style == CounterStyle::Parenthesised { 2 } else { 1 };
+            let first = if style == CounterStyle::Letters { 2 } else { 1 };
             let next_counter = (highest_counter_in_use(&taken, &request.base, request.is_file, style) + 1).max(first);
             with_counter_styled(&request.base, next_counter, request.is_file, style)
         } else {
@@ -172,7 +192,7 @@ pub fn with_counter(base: &str, counter: u32, is_file: bool) -> String {
 pub fn with_counter_styled(base: &str, counter: u32, is_file: bool, style: CounterStyle) -> String {
     let counted = |stem: &str| match style {
         CounterStyle::Dash => format!("{stem}-{counter}"),
-        CounterStyle::Parenthesised => format!("{stem} ({counter})"),
+        CounterStyle::Letters => format!("{stem}_{}", counter_letters(counter)),
     };
     match (is_file, extension_of(base)) {
         (true, Some(extension)) => format!("{}.{extension}", counted(&base[..base.len() - extension.len() - 1])),
@@ -192,16 +212,18 @@ fn counter_of(name: &str, base: &str, is_file: bool, style: CounterStyle) -> Opt
         (true, Some(extension)) => (&base[..base.len() - extension.len() - 1], Some(extension)),
         _ => (base, None),
     };
-    let (opening, closing) = match style {
-        CounterStyle::Dash => ("-", ""),
-        CounterStyle::Parenthesised => (" (", ")"),
+    let opening = match style {
+        CounterStyle::Dash => "-",
+        CounterStyle::Letters => "_",
     };
     let rest = name_key.strip_prefix(&format!("{}{opening}", clash_key(stem)))?;
-    let rest = match extension {
+    let digits = match extension {
         Some(extension) => rest.strip_suffix(&format!(".{}", clash_key(extension)))?,
         None => rest,
     };
-    let digits = rest.strip_suffix(closing)?;
+    if style == CounterStyle::Letters {
+        return letters_counter(digits);
+    }
     if digits.is_empty() || !digits.chars().all(|character| character.is_ascii_digit()) {
         return None;
     }
@@ -237,13 +259,19 @@ mod tests {
     }
 
     #[test]
-    fn parenthesised_counters_start_at_two_and_are_remembered() {
+    fn letter_counters_start_at_b_and_are_remembered() {
         let requests = [request("a", "beach.jpg", 1), request("b", "beach.jpg", 2), request("c", "beach.jpg", 3)];
-        let names = assign_names_styled(&requests, &HashMap::new(), CounterStyle::Parenthesised);
-        assert_eq!((names["a"].as_str(), names["b"].as_str(), names["c"].as_str()), ("beach.jpg", "beach (2).jpg", "beach (3).jpg"));
-        let again = assign_names_styled(&requests[1..], &names, CounterStyle::Parenthesised);
-        assert_eq!(again["b"], "beach (2).jpg", "a remembered name stays");
-        assert_eq!(with_counter_styled("Anna", 2, false, CounterStyle::Parenthesised), "Anna (2)");
+        let names = assign_names_styled(&requests, &HashMap::new(), CounterStyle::Letters);
+        assert_eq!((names["a"].as_str(), names["b"].as_str(), names["c"].as_str()), ("beach.jpg", "beach_b.jpg", "beach_c.jpg"));
+        let again = assign_names_styled(&requests[1..], &names, CounterStyle::Letters);
+        assert_eq!(again["b"], "beach_b.jpg", "a remembered name stays");
+        assert_eq!(with_counter_styled("trip", 2, false, CounterStyle::Letters), "trip_b");
+        let written: Vec<String> = [2, 26, 27, 28, 676, 677].iter().map(|counter| counter_letters(*counter)).collect();
+        assert_eq!(written, ["b", "z", "ba", "bb", "zz", "baa"]);
+        for counter in [2, 26, 27, 676, 677, 100_000] {
+            assert_eq!(letters_counter(&counter_letters(counter)), Some(counter));
+        }
+        assert_eq!((letters_counter("a"), letters_counter("ab"), letters_counter("b1")), (None, None, None));
     }
 
     #[test]

@@ -58,6 +58,9 @@ pub struct TopFolder {
     /// What putting in a file the library already holds does.
     #[serde(default)]
     pub duplicates: DuplicateMode,
+    /// What a picture whose tags skip a level gets.
+    #[serde(default)]
+    pub gaps: GapMode,
 }
 
 impl TopFolder {
@@ -65,6 +68,28 @@ impl TopFolder {
     pub fn tag(&self) -> &str {
         self.tag.as_deref().unwrap_or(&self.name)
     }
+
+    /// The levels whose values are subfolders of a folder whose deepest tag is of level `after` (`None` for the top
+    /// folder itself): the next level, or with `skip` every later one.
+    pub fn next_levels(&self, after: Option<usize>) -> std::ops::Range<usize> {
+        let first = after.map_or(0, |level| level + 1).min(self.levels.len());
+        match self.gaps {
+            GapMode::Strict => first..(first + 1).min(self.levels.len()),
+            GapMode::Skip => first..self.levels.len(),
+        }
+    }
+}
+
+/// What a picture whose tags skip a level gets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GapMode {
+    /// It is not placed in this top folder: the tags are at fault, and the hunt lists it.
+    #[default]
+    Strict,
+    /// The missing level is skipped: it shows under the next level it has. A folder then stands for its tags and none
+    /// of the kinds it skipped.
+    Skip,
 }
 
 /// What deleting a file does.
@@ -189,9 +214,13 @@ impl Declaration {
         let mut out = String::new();
         for folder in &self.folders {
             out.push_str(&format!(
-                "{}/  (tag {}; delete {}; duplicates {})\n",
+                "{}/  (tag {}; gaps {}; delete {}; duplicates {})\n",
                 folder.name,
                 folder.tag(),
+                match folder.gaps {
+                    GapMode::Strict => "strict",
+                    GapMode::Skip => "skip",
+                },
                 match folder.delete {
                     DeleteMode::Picture => "picture",
                     DeleteMode::Tag => "tag",
@@ -201,16 +230,18 @@ impl Declaration {
                     DuplicateMode::Refuse => "refuse",
                 }
             ));
-            self.skeleton_levels(&folder.levels, 1, &mut out);
+            self.skeleton_levels(folder, None, 1, &mut out);
         }
         out
     }
 
-    fn skeleton_levels(&self, levels: &[String], depth: usize, out: &mut String) {
-        let Some((kind, deeper)) = levels.split_first() else { return };
-        for tag in &self.kinds[kind].tags {
-            out.push_str(&format!("{}{tag}/  [{kind}]\n", "  ".repeat(depth)));
-            self.skeleton_levels(deeper, depth + 1, out);
+    fn skeleton_levels(&self, folder: &TopFolder, after: Option<usize>, depth: usize, out: &mut String) {
+        for level in folder.next_levels(after) {
+            let kind = &folder.levels[level];
+            for tag in &self.kinds[kind].tags {
+                out.push_str(&format!("{}{tag}/  [{kind}]\n", "  ".repeat(depth)));
+                self.skeleton_levels(folder, Some(level), depth + 1, out);
+            }
         }
     }
 }
@@ -239,8 +270,12 @@ mod tests {
         assert_eq!(declaration.folders[1].delete, DeleteMode::Picture);
         assert_eq!(declaration.folders[1].duplicates, DuplicateMode::Add);
         assert_eq!(declaration.folders[1].tag(), "photos");
+        assert_eq!((declaration.folders[0].gaps, declaration.folders[1].gaps, declaration.folders[2].gaps), (GapMode::Strict, GapMode::Skip, GapMode::Strict));
         assert_eq!(declaration.kind_of("2026"), Some("year"));
-        assert_eq!(declaration.tags(), ["screenshots", "photos", "wallpaper", "laptop", "desktop", "2025", "2026"]);
+        assert_eq!(
+            declaration.tags(),
+            ["screenshots", "photos", "wallpaper", "laptop", "desktop", "01", "02", "family", "travel", "2025", "2026"]
+        );
     }
 
     #[test]
@@ -256,15 +291,31 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "screenshots/  (tag screenshots; delete tag; duplicates refuse)",
+                "screenshots/  (tag screenshots; gaps strict; delete tag; duplicates refuse)",
                 "  laptop/  [device]",
                 "    2025/  [year]",
+                "      01/  [month]",
+                "      02/  [month]",
                 "    2026/  [year]",
+                "      01/  [month]",
+                "      02/  [month]",
                 "  desktop/  [device]",
                 "    2025/  [year]",
+                "      01/  [month]",
+                "      02/  [month]",
                 "    2026/  [year]",
-                "photos/  (tag photos; delete picture; duplicates add)",
-                "wallpapers/  (tag wallpaper; delete picture; duplicates add)",
+                "      01/  [month]",
+                "      02/  [month]",
+                "photos/  (tag photos; gaps skip; delete picture; duplicates add)",
+                "  family/  [theme]",
+                "    2025/  [year]",
+                "    2026/  [year]",
+                "  travel/  [theme]",
+                "    2025/  [year]",
+                "    2026/  [year]",
+                "  2025/  [year]",
+                "  2026/  [year]",
+                "wallpapers/  (tag wallpaper; gaps strict; delete picture; duplicates add)",
             ]
         );
     }
@@ -276,6 +327,13 @@ mod tests {
     #[test]
     fn a_tag_in_two_kinds_is_refused() {
         let text = "[kinds.a]\ntags = [\"x\"]\n[kinds.b]\ntags = [\"X\"]\n[[folders]]\nname = \"f\"\n";
+        assert!(matches!(refused(text), DeclarationError::Ambiguous { tag, .. } if tag == "X"));
+    }
+
+    #[test]
+    fn a_skip_layout_whose_kinds_could_meet_by_name_in_one_folder_is_refused() {
+        // With `skip`, a folder lists the values of every later kind side by side, so two kinds must not share a name.
+        let text = "[kinds.a]\ntags = [\"x\"]\n[kinds.b]\ntags = [\"X\"]\n[[folders]]\nname = \"f\"\nlevels = [\"a\", \"b\"]\ngaps = \"skip\"\n";
         assert!(matches!(refused(text), DeclarationError::Ambiguous { tag, .. } if tag == "X"));
     }
 

@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(drive.make_folder(&path(&["f:photos", "p:Party"]), "inner"), Err(StoreError::NotHere), "no album in an album");
         assert_eq!(drive.make_folder(&path(&["f:photos"]), ".hidden"), Err(StoreError::NotHere));
         let listed = drive.list(&path(&["f:photos"])).await.unwrap();
-        assert_eq!(listed.folders.iter().map(|folder| folder.name.as_str()).collect::<Vec<_>>(), ["Trip", "Party"]);
+        assert_eq!(listed.folders.iter().map(|folder| folder.name.as_str()).collect::<Vec<_>>(), ["family", "travel", "2025", "2026", "Trip", "Party"]);
         assert!(drive.list(&path(&["f:photos", "p:Party"])).await.unwrap().folders.is_empty());
         // Kept on this host across a restart.
         let again = self::drive(&state);

@@ -906,8 +906,8 @@ pub trait TreeExtension: Send + Sync {
 }
 
 /// The names of one extension folder's entries, by folder key and Asset id. Files are named by their original names;
-/// reserved folders come first and take their names back from anything that held them before. A clash counter is
-/// written ` (2)`, ` (3)`, never as a bare number, so it is not mistaken for a number in a picture's own name.
+/// reserved folders come first and take their names back from anything that held them before. A clash is marked with
+/// letters (`beach_b.jpg`, `beach_c.jpg`), never a digit, so it is not mistaken for a number a name carries.
 pub fn extension_names(listing: &ExtensionListing, remembered: &HashMap<String, String>) -> HashMap<String, String> {
     let folders = listing.folders.iter().map(|child| NameRequest {
         key: child.key.clone(),
@@ -927,7 +927,7 @@ pub fn extension_names(listing: &ExtensionListing, remembered: &HashMap<String, 
     let is_reserved_key = |key: &str| listing.folders.iter().any(|child| child.reserved && child.key == key);
     let kept: HashMap<String, String> =
         remembered.iter().filter(|(key, name)| is_reserved_key(key) || !reserved.contains(&clash_key(name))).map(|(key, name)| (key.clone(), name.clone())).collect();
-    crate::naming::assign_names_styled(&requests, &kept, crate::naming::CounterStyle::Parenthesised)
+    crate::naming::assign_names_styled(&requests, &kept, crate::naming::CounterStyle::Letters)
 }
 
 /// Whether a date folder holds the Asset's date: its year, month or day, in the timeline or in an album, person,
@@ -1087,9 +1087,9 @@ mod tests {
         let top = NodeKey::Extension(vec!["top".into()]);
         assert_eq!(root[0].node, top);
         let inside = tree.list(&top).await.unwrap();
-        assert_eq!(names(&inside), ["photo (2).jpg", "photo.jpg"], "the folder came first and keeps the plain name");
+        assert_eq!(names(&inside), ["photo.jpg", "photo_b.jpg"], "the folder came first and keeps the plain name");
         let file = inside.iter().find(|entry| matches!(entry.kind, EntryKind::File { .. })).unwrap();
-        assert_eq!(file.name, "photo (2).jpg");
+        assert_eq!(file.name, "photo_b.jpg");
         assert_eq!(tree.parent_of(&file.node).await.unwrap(), Some(top.clone()));
         assert_eq!(tree.parent_of(&top).await.unwrap(), Some(NodeKey::Root));
         assert_eq!(NodeKey::from_storage_key(&file.node.storage_key()), Some(file.node.clone()));

@@ -50,6 +50,9 @@ tags = ["laptop", "desktop"]
 [kinds.year]
 tags = ["2025", "2026"]
 
+[kinds.theme]
+tags = ["family", "travel"]
+
 [[folders]]
 name = "screenshots"
 levels = ["device", "year"]   # screenshots/laptop/2026/
@@ -57,22 +60,30 @@ delete = "tag"
 duplicates = "refuse"
 
 [[folders]]
-name = "photos"               # photos/<album>/
+name = "photos"
+levels = ["theme", "year"]    # photos/travel/2026/, photos/travel/, photos/2026/, then albums
+gaps = "skip"
 ```
 
 How tags become the tree:
 
 - A picture shows in each top folder whose tag it carries, at every combination of its values of the levels, and
   stays at the level where its tags end.
-- A picture whose tags skip a level (a year without a device, above) is not placed: the tags are at fault.
+- A picture whose tags skip a level (a year without a device, above): with `gaps = "strict"` (the default) it is
+  not placed, the tags are at fault and `cimx hunt` lists it; with `gaps = "skip"` the level is passed over and it
+  shows under the next level it has. With `skip`, a folder lists the values of every later level (a theme folder
+  and a year folder side by side), and a year folder there holds the pictures of that year without any theme. A
+  picture shows once per top folder, at the deepest folder it fits, never also above it.
 - An album shows as a subfolder where all its tagged pictures meet: in every top folder whose tag they all carry, at
   the deepest folder whose tags they all carry. Pictures without any top folder's tag do not count for that. Inside
   the album folder are all its pictures; elsewhere in that top folder they do not show. An album whose pictures
   share no top folder shows nowhere.
-- A declared tag folder keeps its name; anything else of the same name in that folder gets a counter in
-  parentheses, from 2 on (`beach (2).jpg`, `Trip (2)`), a form kept apart from numbers a name carries itself. Files
-  are named by their original names.
-- A declaration that gives one tag two meanings (two kinds, or a folder's tag and a level's value) is refused.
+- A declared tag folder keeps its name; anything else of the same name in that folder is marked with an underscore
+  and letters before the extension, from the second on (`beach.jpg`, `beach_b.jpg`, `beach_c.jpg`, after `_z` comes
+  `_ba`; a folder `trip_b`). No digit, no space: numbers in names are left for other meanings. Files are named by
+  their original names.
+- A declaration that gives one tag two meanings (two kinds, or a folder's tag and a level's value; names compared
+  without case) is refused. So with `skip`, values of different kinds never meet by name in one folder.
 
 ### Commands
 

@@ -5,8 +5,10 @@
 //! - A top folder holds the pictures carrying its tag. Each level below it is one kind of tag: a picture goes into the
 //!   folder of each value of that kind it carries, and stays at the level where its tags end.
 //! - Every declared value shows as a folder, even when empty.
-//! - A picture whose tags skip a level (a year but no device, where the device comes first) is not placed in that top
-//!   folder: the tags are at fault, and the hunt lists it.
+//! - A picture whose tags skip a level (a year but no device, where the device comes first): with `gaps = "strict"`
+//!   it is not placed in that top folder (the tags are at fault, and the hunt lists it); with `gaps = "skip"` the level
+//!   is passed over and it shows under the next level it has. With `skip`, a folder lists the values of every later
+//!   level, and a folder stands for its tags and none of the kinds it passed over.
 //! - An album shows as a subfolder of the deepest folder whose tags all its tagged pictures carry, in every top folder
 //!   whose tag they all carry. Pictures without any top folder's tag do not count for that, and show inside the album
 //!   only. Inside the album are all its pictures; outside it, in that top folder, they do not show.
@@ -22,7 +24,7 @@ use immich_mount_core::model::Asset;
 use immich_mount_core::tree::ExtensionFolder;
 use serde::Serialize;
 
-use crate::declaration::{Declaration, TopFolder};
+use crate::declaration::{Declaration, GapMode, TopFolder};
 
 /// A picture and the values of every tag of the user's on it.
 #[derive(Debug, Clone, PartialEq)]
@@ -126,7 +128,7 @@ pub fn build(declaration: &Declaration, library: &Library) -> Layout {
 
     for folder in &declaration.folders {
         let base = vec![top_key(folder)];
-        skeleton(declaration, &folder.levels, base.clone(), &mut layout.listings);
+        skeleton(declaration, folder, None, base.clone(), &mut layout.listings);
 
         let mut in_albums: HashSet<&str> = HashSet::new();
         for album in &library.albums {
@@ -136,10 +138,13 @@ pub fn build(declaration: &Declaration, library: &Library) -> Layout {
             }
             let mut path = base.clone();
             for kind in &folder.levels {
-                let common: Vec<&String> =
-                    declaration.kinds[kind].tags.iter().filter(|value| counting.iter().all(|picture| picture.tags.contains(*value))).collect();
+                let values = &declaration.kinds[kind].tags;
+                let common: Vec<&String> = values.iter().filter(|value| counting.iter().all(|picture| picture.tags.contains(*value))).collect();
+                let none_has_it = || counting.iter().all(|picture| !values.iter().any(|value| picture.tags.contains(value)));
                 match common.as_slice() {
                     [only] => path.push(tag_key(only)),
+                    // With `skip`, a level none of its pictures has is passed over, as it is for each of them.
+                    [] if folder.gaps == GapMode::Skip && none_has_it() => {}
                     _ => break,
                 }
             }
@@ -227,32 +232,30 @@ pub fn build(declaration: &Declaration, library: &Library) -> Layout {
     layout
 }
 
-/// The declared folders below `path`, every value of each level, empty ones included.
-fn skeleton(declaration: &Declaration, levels: &[String], path: Vec<String>, listings: &mut HashMap<Vec<String>, Listing>) {
-    let Some((kind, deeper)) = levels.split_first() else {
-        listings.insert(path, Listing::default());
-        return;
-    };
-    let values = &declaration.kinds[kind].tags;
-    listings.insert(path.clone(), Listing { folders: values.iter().map(|value| reserved(tag_key(value), value)).collect(), assets: Vec::new() });
-    for value in values {
+/// The declared folders below `path`, whose deepest tag is of level `after`: every value of the next level (with
+/// `skip`, of every later level), empty ones included, and their folders in turn.
+fn skeleton(declaration: &Declaration, folder: &TopFolder, after: Option<usize>, path: Vec<String>, listings: &mut HashMap<Vec<String>, Listing>) {
+    let children: Vec<(usize, &String)> =
+        folder.next_levels(after).flat_map(|level| declaration.kinds[&folder.levels[level]].tags.iter().map(move |value| (level, value))).collect();
+    listings.insert(path.clone(), Listing { folders: children.iter().map(|(_, value)| reserved(tag_key(value), value)).collect(), assets: Vec::new() });
+    for (level, value) in children {
         let mut child = path.clone();
         child.push(tag_key(value));
-        skeleton(declaration, deeper, child, listings);
+        skeleton(declaration, folder, Some(level), child, listings);
     }
 }
 
-/// The folders below a top folder a picture goes into, as key parts; the kind of the skipped level when its tags
-/// skip one.
+/// The folders below a top folder a picture goes into, as key parts. A level its tags skip is the kind returned as
+/// the fault with `strict`, and passed over with `skip`.
 fn placements<'a>(declaration: &Declaration, folder: &'a TopFolder, picture: &Picture) -> Result<Vec<Vec<String>>, &'a str> {
     let values: Vec<Vec<&String>> =
         folder.levels.iter().map(|kind| declaration.kinds[kind].tags.iter().filter(|value| picture.tags.contains(*value)).collect()).collect();
     let depth = values.iter().take_while(|level| !level.is_empty()).count();
-    if values[depth..].iter().any(|level| !level.is_empty()) {
+    if folder.gaps == GapMode::Strict && values[depth..].iter().any(|level| !level.is_empty()) {
         return Err(&folder.levels[depth]);
     }
     let mut paths: Vec<Vec<String>> = vec![Vec::new()];
-    for level in &values[..depth] {
+    for level in values.iter().filter(|level| !level.is_empty()) {
         paths = paths.iter().flat_map(|path| level.iter().map(move |value| [path.clone(), vec![tag_key(value)]].concat())).collect();
     }
     Ok(paths)
@@ -287,14 +290,16 @@ pub fn place_of<'a>(declaration: &'a Declaration, path: &[String]) -> Option<Pla
     let (top, rest) = path.split_first()?;
     let folder = declaration.folders.iter().find(|folder| top_key(folder) == *top)?;
     let mut place = Place { folder, tags: vec![folder.tag().to_owned()], target: Target::Folder };
-    for (index, part) in rest.iter().enumerate() {
+    let mut after: Option<usize> = None;
+    for part in rest {
         if place.target != Target::Folder {
             return None;
         }
         match part.split_once(':')? {
             ("t", value) => {
-                let kind = folder.levels.get(index)?;
-                declaration.kinds[kind].tags.iter().any(|tag| tag == value).then_some(())?;
+                let kind = declaration.kind_of(value)?;
+                let level = folder.next_levels(after).find(|level| folder.levels[*level] == kind)?;
+                after = Some(level);
                 place.tags.push(value.to_owned());
             }
             ("a", album_id) => place.target = Target::Album(album_id.to_owned()),
@@ -320,19 +325,26 @@ pub fn shown_path(declaration: &Declaration, path: &[String]) -> String {
 /// What a folder stands for: its top folder's tag, the tag of each level below it, and its album.
 pub fn explain(declaration: &Declaration, path: &[String]) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut levels: &[String] = &[];
+    let mut top: Option<&TopFolder> = None;
+    let mut next = 0;
     for part in path {
         match part.split_once(':') {
             Some(("f", name)) => {
-                if let Some(folder) = declaration.folders.iter().find(|folder| folder.name == name) {
+                top = declaration.folders.iter().find(|folder| folder.name == name);
+                if let Some(folder) = top {
                     lines.push(format!("top folder {}: tag {}", folder.name, folder.tag()));
-                    levels = &folder.levels;
                 }
             }
             Some(("t", tag)) => {
-                let kind = levels.first().map(String::as_str).unwrap_or("?");
+                let kind = declaration.kind_of(tag).unwrap_or("?");
+                if let Some(level) = top.and_then(|folder| folder.levels.iter().position(|level| level == kind)) {
+                    // A level passed over (`skip`): the folder holds only pictures without a tag of that kind.
+                    for skipped in &top.expect("found above").levels[next.min(level)..level] {
+                        lines.push(format!("{skipped}: none"));
+                    }
+                    next = level + 1;
+                }
                 lines.push(format!("{kind}: tag {tag}"));
-                levels = levels.get(1..).unwrap_or(&[]);
             }
             Some(("a", album_id)) => lines.push(format!("album {album_id}")),
             _ => {}
@@ -399,7 +411,11 @@ mod tests {
         assert_eq!(folder_names(&layout, &[]), ["screenshots", "photos", "wallpapers"]);
         assert_eq!(folder_names(&layout, &["f:screenshots"]), ["laptop", "desktop"]);
         assert_eq!(folder_names(&layout, &["f:screenshots", "t:desktop"]), ["2025", "2026"]);
-        assert!(folder_names(&layout, &["f:screenshots", "t:desktop", "t:2026"]).is_empty());
+        assert_eq!(folder_names(&layout, &["f:screenshots", "t:desktop", "t:2026"]), ["01", "02"]);
+        assert!(folder_names(&layout, &["f:screenshots", "t:desktop", "t:2026", "t:02"]).is_empty());
+        assert_eq!(folder_names(&layout, &["f:photos"]), ["family", "travel", "2025", "2026"], "with skip, every later level");
+        assert_eq!(folder_names(&layout, &["f:photos", "t:travel"]), ["2025", "2026"]);
+        assert!(folder_names(&layout, &["f:photos", "t:2025"]).is_empty());
         assert!(layout.findings.is_empty());
     }
 
@@ -432,6 +448,33 @@ mod tests {
             layout.findings,
             [Finding::Gap { asset_id: "gap".into(), file_name: "gap.jpg".into(), folder: "screenshots".into(), missing: "device".into() }]
         );
+    }
+
+    #[test]
+    fn with_skip_a_missing_level_is_passed_over_and_the_picture_shows_once_at_its_deepest_place() {
+        let layout = build(
+            &declaration(),
+            &library(
+                vec![
+                    picture("year", 1, &["photos", "2025"]),
+                    picture("theme", 2, &["photos", "travel"]),
+                    picture("both", 3, &["photos", "travel", "2026"]),
+                    picture("none", 4, &["photos"]),
+                ],
+                vec![album("summer", "Summer", &["year"])],
+            ),
+        );
+        assert!(layout.findings.is_empty(), "no gap is a fault with skip: {:?}", layout.findings);
+        assert_eq!(layout.paths_of("theme"), [path(&["f:photos", "t:travel"])]);
+        assert_eq!(layout.paths_of("both"), [path(&["f:photos", "t:travel", "t:2026"])], "never also at an ancestor");
+        assert_eq!(layout.paths_of("none"), [path(&["f:photos"])]);
+        assert_eq!(folder_names(&layout, &["f:photos", "t:2025"]), ["Summer"], "an album passes over the level as its pictures do");
+        assert_eq!(layout.paths_of("year"), [path(&["f:photos", "t:2025", "a:summer"])]);
+        assert_eq!(explain(&declaration(), &path(&["f:photos", "t:2025"])), ["top folder photos: tag photos", "theme: none", "year: tag 2025"]);
+        let declaration = declaration();
+        let place = place_of(&declaration, &path(&["f:photos", "t:2025"])).unwrap();
+        assert_eq!(place.tags, ["photos", "2025"], "a file put there gets exactly the tags of its path");
+        assert!(place_of(&declaration, &path(&["f:photos", "t:2025", "t:travel"])).is_none(), "levels only go down");
     }
 
     #[test]
@@ -502,7 +545,7 @@ mod tests {
         let extension = immich_mount_core::tree::ExtensionListing { folders: listing.folders.clone(), assets: Vec::new() };
         let names = immich_mount_core::tree::extension_names(&extension, &HashMap::from([("a:x".to_owned(), "2026".to_owned())]));
         assert_eq!(names["t:2026"], "2026");
-        assert_eq!(names["a:x"], "2026 (2)");
+        assert_eq!(names["a:x"], "2026_b");
     }
 
     #[test]

@@ -1,19 +1,29 @@
-# A declaration for tests only: invented folders, devices and years.
+# A declaration for tests only. The layouts follow the ones decided for photos and screenshots; the values (themes,
+# devices, years, months) are invented and few.
 
-[kinds.device]
-tags = ["laptop", "desktop"]
+[kinds.theme]
+tags = ["family", "travel"]
 
 [kinds.year]
 tags = ["2025", "2026"]
 
+[kinds.device]
+tags = ["laptop", "desktop"]
+
+[kinds.month]
+tags = ["01", "02"]
+
 [[folders]]
 name = "screenshots"
-levels = ["device", "year"]
+levels = ["device", "year", "month"]
+gaps = "strict"
 delete = "tag"
 duplicates = "refuse"
 
 [[folders]]
 name = "photos"
+levels = ["theme", "year"]
+gaps = "skip"
 
 [[folders]]
 name = "wallpapers"
