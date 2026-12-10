@@ -18,6 +18,91 @@ without downloading the library first.
 
 ![An Immich album in GNOME Files, with thumbnails from the server](docs/screenshots/files-album.png)
 
+## cimx
+
+This repository is **cimx**, a fork of [Immich Mount](https://github.com/jakobhviid/immich-mount) at v2.38.1. It
+adds a folder tree made of tags: a declaration lists the folders at the root and, for each, which kind of tag forms
+each level below it. The drive shows the library in that tree, and the `cimx` command checks the declaration,
+creates its tags and lists the pictures and albums whose tags keep them out of the tree. Apart from this section,
+this README is Immich Mount's own and describes Immich Mount.
+
+### What is whose
+
+| Part | From | Licence |
+|---|---|---|
+| `crates/cimx/` | cimx | LGPL-3.0-only WITH LGPL-3.0-linking-exception ([LICENSE.md](LICENSE.md)) |
+| `LICENSE.md`, `LICENSES/`, `REUSE.toml`, `.ci/`, `.forgejo/` | cimx | LGPL-3.0-only WITH LGPL-3.0-linking-exception |
+| Everything else, with the small changes cimx makes there (the tree's extension hook, the `layout.file` setting, the workspace's default members) | Immich Mount | MIT ([LICENSE](LICENSE)) |
+
+Upstream's licence, notices and credits are kept as they came. Per-file declarations are in [REUSE.toml](REUSE.toml).
+
+### The declaration
+
+A TOML file. Tags are plain labels, never paths. A top folder stands for one tag (its name, or `tag`); `levels`
+names the kind of tag of each level below it, from the top down. Every declared value shows as a folder, even when
+empty. `delete` (`picture` or `tag`) and `duplicates` (`add` or `refuse`) say what deleting a file and putting in a
+file the library already holds will do there; they are read and checked, and the drive is read-only for now.
+
+```toml
+[kinds.device]
+tags = ["laptop", "desktop"]
+
+[kinds.year]
+tags = ["2025", "2026"]
+
+[[folders]]
+name = "screenshots"
+levels = ["device", "year"]   # screenshots/laptop/2026/
+delete = "tag"
+duplicates = "refuse"
+
+[[folders]]
+name = "photos"               # photos/<album>/
+```
+
+How tags become the tree:
+
+- A picture shows in each top folder whose tag it carries, at every combination of its values of the levels, and
+  stays at the level where its tags end.
+- A picture whose tags skip a level (a year without a device, above) is not placed: the tags are at fault.
+- An album shows as a subfolder where all its tagged pictures meet: in every top folder whose tag they all carry, at
+  the deepest folder whose tags they all carry. Pictures without any top folder's tag do not count for that. Inside
+  the album folder are all its pictures; elsewhere in that top folder they do not show. An album whose pictures
+  share no top folder shows nowhere.
+- A declared tag folder keeps its name; anything else of the same name in that folder gets a counter. Files are
+  named by their original names.
+- A declaration that gives one tag two meanings (two kinds, or a folder's tag and a level's value) is refused.
+
+### Commands
+
+```sh
+cimx check layout.toml                  # validate; print the skeleton it defines (no server needed)
+cimx apply -d layout.toml               # the declared tags Immich lacks (dry run)
+cimx apply -d layout.toml --apply       # create them; running it again creates nothing
+cimx hunt -d layout.toml                # pictures and albums the tree cannot place, and albums other users own
+cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands for
+cimx where -d layout.toml <asset id>    # every path a picture shows at
+```
+
+The server and an API key come from `--server` and `--key-file` (a file readable by its owner only), or
+`CIMX_SERVER` and `CIMX_KEY_FILE`; the declaration from `-d` or `CIMX_DECLARATION`. `--json` prints JSON. The key
+needs `tag.read`, `asset.read`, `album.read` and `user.read`, and `tag.create` for `apply --apply`.
+
+The drive shows the tree once `layout.file` points at the declaration
+(`immich-mount configure set layout.file ~/layout.toml`): the root then holds the declared folders instead of the
+sections, and every folder is read-only.
+
+### Building and testing
+
+`cargo build`, `cargo clippy --all-targets -- -D warnings` and `cargo test` cover the drive and cimx; the GNOME, KDE
+and Apple front ends stay in the tree but are not default members. The contract tests write to the server, so they
+run only against a disposable one (`lab/immich-server/`):
+
+```sh
+set -a; . lab/immich-server/.env.local; set +a
+CIMX_DISPOSABLE=1 cargo test -p cimx --test contract -- --ignored --test-threads=1
+```
+
 ## What it does
 
 - **Your library as folders:** the timeline by year and month, albums, people and places, and your favorites and
@@ -242,4 +327,4 @@ commit history.
 ## License
 
 [MIT](LICENSE). Code adapted from other MIT projects keeps its notice in
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). cimx's own parts are licensed as the section "cimx" above says.

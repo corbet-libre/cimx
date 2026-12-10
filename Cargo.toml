@@ -8,6 +8,7 @@ default-members = [
     "crates/immich-mount-core",
     "crates/immich-mount-linux",
     "crates/immich-mount",
+    "crates/cimx",
 ]
 
 [workspace.package]

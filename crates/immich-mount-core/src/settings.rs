@@ -76,6 +76,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "crosslink.hidden", kind: Kind::Text, description: "Apps left out of Show in, by their desktop entry or bundle id, separated by ;", default: "" },
     Setting { key: "updates.check", kind: Kind::Bool, description: "Tell me when a new version is out", default: "true" },
     Setting { key: "credential.file", kind: Kind::Path, description: "Headless only: a 0600 file holding the credential", default: "" },
+    Setting { key: "layout.file", kind: Kind::Path, description: "A cimx declaration: the root shows its folders, laid out by tags", default: "" },
 ];
 
 /// The cache sizes the settings windows offer, in decimal units as the file managers count; any other size set in
@@ -128,6 +129,7 @@ pub const PANES: &[(&str, Pane)] = &[
     ("crosslink.hidden", Pane::CommandLine),
     ("updates.check", Pane::General),
     ("credential.file", Pane::CommandLine),
+    ("layout.file", Pane::CommandLine),
 ];
 
 /// A setting's pane.
@@ -257,6 +259,8 @@ pub struct Config {
     /// The apps left out of Show in *app*, by desktop entry or bundle id, separated by `;`.
     pub crosslink_hidden: String,
     pub credential_file: Option<String>,
+    /// A cimx declaration (`layout.file`): the root shows its folders instead of the sections.
+    pub layout_file: Option<String>,
 }
 
 impl Config {
@@ -310,6 +314,7 @@ impl Config {
             web_links: flag("web.links")?,
             crosslink_hidden: optional("crosslink.hidden")?.unwrap_or_default(),
             credential_file: optional("credential.file")?,
+            layout_file: optional("layout.file")?,
         })
     }
 }

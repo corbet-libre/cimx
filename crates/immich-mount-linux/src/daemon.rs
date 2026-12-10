@@ -142,6 +142,7 @@ pub fn serve<Source>(
     thumbnail_directory: &Path,
     not_uploaded_directory: &Path,
     updates: Option<(crate::updates::Check, PathBuf)>,
+    extension: Option<Arc<dyn immich_mount_core::tree::TreeExtension>>,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<StopReason, DaemonError>
 where
@@ -182,7 +183,11 @@ where
     let (sharp_thumbnails, safety_net, cache_limit_bytes) = (config.sharp_thumbnails, config.thumbnail_safety_net, config.cache_limit_bytes);
     let (uploads_enabled, upload_folders, drive_name) = (config.uploads_enabled, config.upload_folders, config.mount_name);
     let (crosslink_enabled, crosslink_hidden, web_links) = (config.crosslink_enabled, config.crosslink_hidden.clone(), config.web_links);
-    let tree = Arc::new(Tree::new(source.clone(), store, config));
+    let tree = Tree::new(source.clone(), store, config);
+    let tree = Arc::new(match extension {
+        Some(extension) => tree.with_extension(extension),
+        None => tree,
+    });
     let content_directory = account_cache.join("content");
     let seeder = Seeder::new(Arc::new(source.clone()), thumbnail_directory, account_cache, sharp_thumbnails)
         .map_err(|error| prepare_error(account_cache, error.to_string()))?;

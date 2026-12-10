@@ -448,6 +448,11 @@ pub fn daemon(paths: &Paths) -> Result<Option<StopReason>> {
         Some(me) => (Some(me.email), Some(me.id)),
         None => (version.is_some().then(|| runtime.block_on(client.my_email()).ok()).flatten(), None),
     };
+    // A cimx declaration lays the root out by tags (`layout.file`); a declaration that does not hold stops the start.
+    let extension = match config.layout_file.as_deref() {
+        Some(file) => Some(cimx::drive::extension(&paths.expand(file), client.clone())?),
+        None => None,
+    };
     let source = Arc::new(ImmichSource::new(client));
     let server = daemon::ServerInfo { url: server_url, version, account, user_id };
     let updates = crate::updates::wanted(&config).then(|| (crate::updates::check(), paths.state_directory.join("update-told")));
@@ -466,7 +471,7 @@ pub fn daemon(paths: &Paths) -> Result<Option<StopReason>> {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
     });
-    let served = daemon::serve(source, server, config, &mount_point, &account_cache, &paths.thumbnail_directory, &paths.not_uploaded_directory(), updates, &runtime);
+    let served = daemon::serve(source, server, config, &mount_point, &account_cache, &paths.thumbnail_directory, &paths.not_uploaded_directory(), updates, extension, &runtime);
     if !served_elsewhere {
         if let Err(error) = immich_mount_linux::gnome::list_mount_in_fstab(paths, None) {
             log::warn!("could not take the mount out of the volume monitor's fstab: {error}");

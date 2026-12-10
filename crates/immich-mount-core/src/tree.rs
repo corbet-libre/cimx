@@ -16,7 +16,7 @@ use crate::layout::{
     GroupingMode, Section,
 };
 use crate::model::{Album, Asset, YearMonth};
-use crate::naming::{assign_names, file_base_name, sanitise, NameRequest};
+use crate::naming::{assign_names, clash_key, file_base_name, sanitise, NameRequest};
 use crate::settings::Config;
 use crate::source::{LibraryChanges, LibrarySource, SourceError, Watched};
 
@@ -43,6 +43,8 @@ pub enum NodeKey {
     GroupYear { base: Box<NodeKey>, year: i32 },
     GroupMonth { base: Box<NodeKey>, month: YearMonth },
     Asset { parent: Box<NodeKey>, asset_id: String },
+    /// A folder laid out by a `TreeExtension`, by the key parts from the root down.
+    Extension(Vec<String>),
 }
 
 impl NodeKey {
@@ -73,6 +75,9 @@ impl NodeKey {
                 format!("group-month|{}|{}-{:02}", escape(&base.storage_key()), month.year, month.month)
             }
             NodeKey::Asset { parent, asset_id } => format!("asset|{}|{}", escape(&parent.storage_key()), escape(asset_id)),
+            NodeKey::Extension(path) => {
+                std::iter::once("extension".to_owned()).chain(path.iter().map(|part| escape(part))).collect::<Vec<_>>().join("|")
+            }
         }
     }
 
@@ -92,6 +97,7 @@ impl NodeKey {
             ["root"] => NodeKey::Root,
             ["upload"] => NodeKey::Upload,
             ["upload-folder", path @ ..] if !path.is_empty() => NodeKey::UploadFolder(path.iter().map(|name| unescape(name)).collect()),
+            ["extension", path @ ..] if !path.is_empty() => NodeKey::Extension(path.iter().map(|part| unescape(part)).collect()),
             ["section", "Photos"] => NodeKey::Section(SectionKey::Photos),
             ["section", "Albums"] => NodeKey::Section(SectionKey::Albums),
             ["section", "People"] => NodeKey::Section(SectionKey::People),
@@ -261,6 +267,8 @@ pub fn is_touched(node: &NodeKey, changes: &LibraryChanges) -> bool {
         NodeKey::Section(SectionKey::Archive) => changes.archive_changed,
         NodeKey::Section(SectionKey::Favorites) => changes.favorites_changed,
         NodeKey::GroupYear { base, .. } | NodeKey::GroupMonth { base, .. } => is_touched(base, changes),
+        // An extension's folders are laid out from the whole library: any change may move them.
+        NodeKey::Extension(_) => !changes.is_empty(),
         _ => false,
     }
 }
@@ -280,6 +288,8 @@ pub struct Tree<Source, Names> {
     in_flight: Mutex<HashMap<NodeKey, Arc<tokio::sync::Mutex<()>>>>,
     /// Counts invalidations. A fetch that saw the server before an invalidation must not be cached as fresh after it.
     generation: std::sync::atomic::AtomicU64,
+    /// Lays out the folders below the root in place of the sections, when set.
+    extension: Option<Arc<dyn TreeExtension>>,
 }
 
 impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
@@ -292,7 +302,14 @@ impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
             base_assets: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             generation: std::sync::atomic::AtomicU64::new(0),
+            extension: None,
         }
+    }
+
+    /// The tree with its root laid out by `extension` instead of the sections and the Upload folder.
+    pub fn with_extension(mut self, extension: Arc<dyn TreeExtension>) -> Self {
+        self.extension = Some(extension);
+        self
     }
 
     pub fn config(&self) -> &Config {
@@ -321,6 +338,9 @@ impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
         self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.listings.lock().expect("listing cache lock").clear();
         self.base_assets.lock().expect("base asset lock").clear();
+        if let Some(extension) = &self.extension {
+            extension.forget();
+        }
     }
 
     /// Forget every listing of the timeline (Photos, its years, months and days), after an upload whose month is not
@@ -339,6 +359,9 @@ impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
             return 0;
         }
         self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(extension) = &self.extension {
+            extension.forget();
+        }
         self.base_assets.lock().expect("base asset lock").retain(|node, _| !is_touched(node, changes));
         let mut listings = self.listings.lock().expect("listing cache lock");
         let before = listings.len();
@@ -433,6 +456,8 @@ impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
             NodeKey::GroupYear { base, .. } => (**base).clone(),
             NodeKey::GroupMonth { base, month } => NodeKey::GroupYear { base: base.clone(), year: month.year },
             NodeKey::Asset { parent, .. } => (**parent).clone(),
+            NodeKey::Extension(path) if path.len() > 1 => NodeKey::Extension(path[..path.len() - 1].to_vec()),
+            NodeKey::Extension(_) => NodeKey::Root,
         };
         Ok(Some(parent))
     }
@@ -570,6 +595,11 @@ impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
     }
 
     async fn list_uncached(&self, node: &NodeKey) -> Result<Vec<Entry>, SourceError> {
+        match (node, &self.extension) {
+            (NodeKey::Root, Some(extension)) => return self.extension_entries(extension.as_ref(), node, &[]).await,
+            (NodeKey::Extension(path), Some(extension)) => return self.extension_entries(extension.as_ref(), node, path).await,
+            _ => {}
+        }
         match node {
             NodeKey::Root => Ok(self.root_entries()),
             NodeKey::Upload | NodeKey::UploadFolder(_) => Ok(Vec::new()),
@@ -666,8 +696,29 @@ impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
                     .collect();
                 Ok(self.file_entries(node, &assets))
             }
-            NodeKey::Asset { .. } => Err(SourceError::NotFound),
+            NodeKey::Asset { .. } | NodeKey::Extension(_) => Err(SourceError::NotFound),
         }
+    }
+
+    /// A folder of an extension: its subfolders and files, named as one folder, with the names handed out before.
+    async fn extension_entries(&self, extension: &dyn TreeExtension, node: &NodeKey, path: &[String]) -> Result<Vec<Entry>, SourceError> {
+        let listing = extension.list(path).await?;
+        let remembered = self.names.remembered(node);
+        let names = extension_names(&listing, &remembered);
+        if names != remembered {
+            self.names.remember(node, &names);
+        }
+        let folders = listing.folders.iter().map(|child| {
+            let mut child_path = path.to_vec();
+            child_path.push(child.key.clone());
+            folder(names[&child.key].clone(), NodeKey::Extension(child_path))
+        });
+        let files = listing.assets.iter().map(|asset| Entry {
+            name: names[&asset.id].clone(),
+            node: NodeKey::Asset { parent: Box::new(node.clone()), asset_id: asset.id.clone() },
+            kind: EntryKind::File { asset_id: asset.id.clone(), size: asset.size, modified: asset.captured_at },
+        });
+        Ok(folders.chain(files).collect())
     }
 
     fn root_entries(&self) -> Vec<Entry> {
@@ -768,6 +819,59 @@ impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
         }
         names
     }
+}
+
+/// A folder an extension lays out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtensionFolder {
+    /// Its part of the key, unique in its folder and never equal to an Asset id there.
+    pub key: String,
+    /// Its name before clashes are resolved.
+    pub name: String,
+    /// A reserved name is never lost in a clash: an entry that held it before gives it up.
+    pub reserved: bool,
+    /// Decides, among the unreserved, who keeps the plain name.
+    pub created_at: DateTime<Utc>,
+}
+
+/// What one folder of an extension holds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExtensionListing {
+    pub folders: Vec<ExtensionFolder>,
+    pub assets: Vec<Asset>,
+}
+
+/// Lays out the tree below the root from the library, in place of the sections.
+pub trait TreeExtension: Send + Sync {
+    /// The folder at `path`, the key parts from the root down (empty for the root). `NotFound` for a path it does not
+    /// lay out.
+    fn list<'a>(&'a self, path: &'a [String]) -> futures_util::future::BoxFuture<'a, Result<ExtensionListing, SourceError>>;
+    /// Forget what was read from the library, because it changed.
+    fn forget(&self);
+}
+
+/// The names of one extension folder's entries, by folder key and Asset id. Files are named by their original names;
+/// reserved folders come first and take their names back from anything that held them before.
+pub fn extension_names(listing: &ExtensionListing, remembered: &HashMap<String, String>) -> HashMap<String, String> {
+    let folders = listing.folders.iter().map(|child| NameRequest {
+        key: child.key.clone(),
+        base: sanitise(&child.name, false),
+        created_at: if child.reserved { DateTime::<Utc>::MIN_UTC } else { child.created_at },
+        is_file: false,
+    });
+    let files = listing.assets.iter().map(|asset| NameRequest {
+        key: asset.id.clone(),
+        base: file_base_name(crate::naming::FileNaming::Original, &asset.original_file_name, asset.local_capture_time),
+        created_at: asset.uploaded_at,
+        is_file: true,
+    });
+    let requests: Vec<NameRequest> = folders.chain(files).collect();
+    let reserved: std::collections::HashSet<String> =
+        listing.folders.iter().filter(|child| child.reserved).map(|child| clash_key(&sanitise(&child.name, false))).collect();
+    let is_reserved_key = |key: &str| listing.folders.iter().any(|child| child.reserved && child.key == key);
+    let kept: HashMap<String, String> =
+        remembered.iter().filter(|(key, name)| is_reserved_key(key) || !reserved.contains(&clash_key(name))).map(|(key, name)| (key.clone(), name.clone())).collect();
+    assign_names(&requests, &kept)
 }
 
 /// Whether a date folder holds the Asset's date: its year, month or day, in the timeline or in an album, person,
@@ -887,6 +991,54 @@ mod tests {
         let mut names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
         names.sort();
         names
+    }
+
+    /// An extension with one folder at the root, holding one subfolder and one Asset.
+    struct OneFolder {
+        forgotten: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TreeExtension for OneFolder {
+        fn list<'a>(&'a self, path: &'a [String]) -> futures_util::future::BoxFuture<'a, Result<ExtensionListing, SourceError>> {
+            Box::pin(async move {
+                let child = |key: &str, name: &str, reserved: bool| ExtensionFolder {
+                    key: key.into(),
+                    name: name.into(),
+                    reserved,
+                    created_at: DateTime::<Utc>::UNIX_EPOCH,
+                };
+                match path {
+                    [] => Ok(ExtensionListing { folders: vec![child("top", "Top", true)], assets: Vec::new() }),
+                    [top] if top == "top" => Ok(ExtensionListing {
+                        folders: vec![child("inner", "photo.jpg", false)],
+                        assets: vec![asset("a1", "photo.jpg", 1, 0, 0)],
+                    }),
+                    _ => Err(SourceError::NotFound),
+                }
+            })
+        }
+        fn forget(&self) {
+            self.forgotten.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extension_lays_out_the_root_and_its_folders() {
+        let extension = Arc::new(OneFolder { forgotten: Default::default() });
+        let tree = tree(FakeLibrary::default(), Config::from_toml("").unwrap()).with_extension(extension.clone());
+        let root = tree.list(&NodeKey::Root).await.unwrap();
+        assert_eq!(names(&root), ["Top"]);
+        let top = NodeKey::Extension(vec!["top".into()]);
+        assert_eq!(root[0].node, top);
+        let inside = tree.list(&top).await.unwrap();
+        assert_eq!(names(&inside), ["photo-1.jpg", "photo.jpg"], "the folder came first and keeps the plain name");
+        let file = inside.iter().find(|entry| matches!(entry.kind, EntryKind::File { .. })).unwrap();
+        assert_eq!(file.name, "photo-1.jpg");
+        assert_eq!(tree.parent_of(&file.node).await.unwrap(), Some(top.clone()));
+        assert_eq!(tree.parent_of(&top).await.unwrap(), Some(NodeKey::Root));
+        assert_eq!(NodeKey::from_storage_key(&file.node.storage_key()), Some(file.node.clone()));
+        assert_eq!(tree.apply_changes(&LibraryChanges { albums: vec!["any".into()], ..Default::default() }), 1);
+        assert_eq!(extension.forgotten.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

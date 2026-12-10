@@ -434,6 +434,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cimx"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "futures-util",
+ "immich-api",
+ "immich-mount-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1721,6 +1738,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
+ "cimx",
  "clap",
  "clap_complete",
  "clap_mangen",

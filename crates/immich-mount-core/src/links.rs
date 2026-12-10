@@ -35,7 +35,8 @@ pub fn immich_path(node: &NodeKey) -> Option<String> {
         | NodeKey::TimelineYear(_)
         | NodeKey::TimelineMonth(_)
         | NodeKey::TimelineDay(..)
-        | NodeKey::AlbumYear(_) => None,
+        | NodeKey::AlbumYear(_)
+        | NodeKey::Extension(_) => None,
     }
 }
 
@@ -466,7 +467,8 @@ enum Base {
 /// without one.
 fn folder_base(folder: &NodeKey) -> Option<Base> {
     match folder {
-        NodeKey::TimelineMonth(_) | NodeKey::TimelineDay(..) => Some(Base::Timeline),
+        // A picture in an extension's folder links to the picture itself.
+        NodeKey::TimelineMonth(_) | NodeKey::TimelineDay(..) | NodeKey::Extension(_) => Some(Base::Timeline),
         NodeKey::Album(album_id) => Some(Base::Folder(format!("/albums/{}", encode_id(album_id)))),
         NodeKey::Person(person_id) => Some(Base::Folder(format!("/people/{}", encode_id(person_id)))),
         NodeKey::Section(section @ (SectionKey::Favorites | SectionKey::Archive)) => Some(Base::Folder(section_path(*section).to_owned())),

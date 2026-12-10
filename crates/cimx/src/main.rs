@@ -1,0 +1,204 @@
+//! The `cimx` command: check a declaration, create its tags, hunt faults in the tags, and say what a folder stands for
+//! or where a picture shows.
+//!
+//! Results go to stdout (JSON with `--json`), messages to stderr; the exit code is 0 when the command did what it was
+//! asked, findings included, and 1 on an error.
+
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use immich_api::{Client, Credential};
+use immich_mount_core::tree::{extension_names, ExtensionListing};
+
+use cimx::declaration::Declaration;
+use cimx::gallery::{create_tags, missing_tags, read_library};
+use cimx::layout::{build, explain, Layout, Library};
+
+const USER_AGENT: &str = concat!("cimx/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Parser)]
+#[command(name = "cimx", version, about = "Immich tags as a folder tree")]
+struct Cli {
+    /// The Immich server, such as https://photos.example.org.
+    #[arg(long, global = true, env = "CIMX_SERVER")]
+    server: Option<String>,
+    /// A file, readable by its owner only, holding an API key.
+    #[arg(long, global = true, env = "CIMX_KEY_FILE")]
+    key_file: Option<PathBuf>,
+    /// The declaration.
+    #[arg(short, long, global = true, env = "CIMX_DECLARATION")]
+    declaration: Option<PathBuf>,
+    /// Print results as JSON.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check a declaration and print the tree skeleton it defines. Needs no server.
+    Check { file: PathBuf },
+    /// Create the declared tags Immich does not have. A dry run unless --apply is given.
+    Apply {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// List pictures and albums whose tags keep them out of the tree.
+    Hunt,
+    /// The tags a folder stands for, by its path below the root.
+    Explain { path: String },
+    /// Every path a picture shows at, by its Asset id.
+    Where { asset_id: String },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(error) = run(cli) {
+        eprintln!("cimx: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    if let Command::Check { file } = &cli.command {
+        let declaration = Declaration::read(file)?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "valid": true, "tags": declaration.tags() }))?);
+        } else {
+            print!("{}", declaration.skeleton());
+        }
+        return Ok(());
+    }
+    let declaration = Declaration::read(cli.declaration.as_deref().context("no declaration: give --declaration or CIMX_DECLARATION")?)?;
+    let client = client(cli.server.as_deref(), cli.key_file.as_deref())?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    match cli.command {
+        Command::Check { .. } => unreachable!("answered above"),
+        Command::Apply { apply } => {
+            let missing = runtime.block_on(missing_tags(&client, &declaration))?;
+            let created = if apply { runtime.block_on(create_tags(&client, &missing))? } else { 0 };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "missing": missing, "applied": apply, "created": created }))?);
+            } else {
+                let verb = if apply { "created" } else { "would create" };
+                for tag in &missing {
+                    println!("{verb} {tag}");
+                }
+                eprintln!("{} of {} declared tags missing{}", missing.len(), declaration.tags().len(), if apply { "" } else { " (dry run; --apply to create)" });
+            }
+        }
+        Command::Hunt => {
+            let library = runtime.block_on(read_library(&client, true))?;
+            let layout = build(&declaration, &library);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&layout.findings)?);
+            } else {
+                for finding in &layout.findings {
+                    let value = serde_json::to_value(finding)?;
+                    let fields = value.as_object().expect("a finding is an object");
+                    let parts: Vec<String> = fields
+                        .iter()
+                        .filter(|(name, _)| *name != "fault")
+                        .map(|(name, value)| format!("{name}={}", value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())))
+                        .collect();
+                    println!("{}\t{}", fields["fault"].as_str().unwrap_or_default(), parts.join("\t"));
+                }
+                eprintln!("{} findings", layout.findings.len());
+            }
+        }
+        Command::Explain { path } => {
+            let library = runtime.block_on(read_library(&client, false))?;
+            let layout = build(&declaration, &library);
+            let names = Names::new(&layout, &library);
+            let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
+            let keys = names.keys_at(&segments).with_context(|| format!("no folder {path}"))?;
+            let lines = explain(&declaration, &keys);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&lines)?);
+            } else {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+        }
+        Command::Where { asset_id } => {
+            let library = runtime.block_on(read_library(&client, false))?;
+            let layout = build(&declaration, &library);
+            let names = Names::new(&layout, &library);
+            let paths: Vec<String> = layout
+                .paths_of(&asset_id)
+                .iter()
+                .map(|keys| {
+                    let mut shown = names.path_of(keys);
+                    shown.push(names.name_in(keys, &asset_id));
+                    shown.join("/")
+                })
+                .collect();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&paths)?);
+            } else if paths.is_empty() {
+                eprintln!("{asset_id} shows nowhere");
+            } else {
+                for path in paths {
+                    println!("{path}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn client(server: Option<&str>, key_file: Option<&Path>) -> Result<Client> {
+    let server = server.context("no server: give --server or CIMX_SERVER")?;
+    let key_file = key_file.context("no API key: give --key-file or CIMX_KEY_FILE")?;
+    let metadata = std::fs::metadata(key_file).with_context(|| format!("cannot read {}", key_file.display()))?;
+    if metadata.permissions().mode() & 0o077 != 0 {
+        bail!("{} can be read by others; make it readable by its owner only (chmod 600)", key_file.display());
+    }
+    let key = std::fs::read_to_string(key_file).with_context(|| format!("cannot read {}", key_file.display()))?.trim().to_owned();
+    Ok(Client::new(server, Some(Credential::ApiKey(key)), USER_AGENT)?)
+}
+
+/// The names the tree shows, folder by folder, as a mount that never named anything before would give them.
+struct Names {
+    by_folder: HashMap<Vec<String>, HashMap<String, String>>,
+    layout_folders: HashMap<Vec<String>, Vec<String>>,
+}
+
+impl Names {
+    fn new(layout: &Layout, library: &Library) -> Names {
+        let mut by_folder = HashMap::new();
+        let mut layout_folders = HashMap::new();
+        for (path, listing) in &layout.listings {
+            let assets = listing.assets.iter().map(|id| library.pictures[id].asset.clone()).collect();
+            let extension = ExtensionListing { folders: listing.folders.clone(), assets };
+            by_folder.insert(path.clone(), extension_names(&extension, &HashMap::new()));
+            layout_folders.insert(path.clone(), listing.folders.iter().map(|folder| folder.key.clone()).collect());
+        }
+        Names { by_folder, layout_folders }
+    }
+
+    /// The name of the entry `key` inside the folder `folder`.
+    fn name_in(&self, folder: &[String], key: &str) -> String {
+        self.by_folder.get(folder).and_then(|names| names.get(key)).cloned().unwrap_or_else(|| key.to_owned())
+    }
+
+    /// The names of a folder's path from the root.
+    fn path_of(&self, keys: &[String]) -> Vec<String> {
+        (0..keys.len()).map(|depth| self.name_in(&keys[..depth], &keys[depth])).collect()
+    }
+
+    /// The keys of the folder at these names; `None` when a name is not there.
+    fn keys_at(&self, segments: &[&str]) -> Option<Vec<String>> {
+        let mut keys: Vec<String> = Vec::new();
+        for segment in segments {
+            let child = self.layout_folders.get(&keys)?.iter().find(|key| self.name_in(&keys, key) == *segment)?.clone();
+            keys.push(child);
+        }
+        Some(keys)
+    }
+}

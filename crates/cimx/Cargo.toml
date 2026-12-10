@@ -1,0 +1,28 @@
+[package]
+name = "cimx"
+description = "Immich tags as a folder tree: a declared layout of top folders and tag levels, for the mount and the command line"
+version.workspace = true
+edition.workspace = true
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+repository = "https://git.corbet.ch/corbet-libre/cimx.git"
+publish = false
+
+[[bin]]
+name = "cimx"
+path = "src/main.rs"
+
+[dependencies]
+immich-api = { path = "../immich-api" }
+immich-mount-core = { path = "../immich-mount-core" }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "wrap_help", "env"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
