@@ -123,7 +123,10 @@ Deleting, moving, copying inside the drive and renaming are refused for now.
 
 `cargo build`, `cargo clippy --all-targets -- -D warnings` and `cargo test` cover the drive and cimx; the GNOME, KDE
 and Apple front ends stay in the tree but are not default members. The contract tests write to the server, so they
-run only against a disposable one (`lab/immich-server/`):
+run only against a disposable one. The `contract` workflow (started by hand) runs `.ci/contract.sh`, which signs up an
+administrator on a disposable server at `127.0.0.1:2283` (on the CI hosts it starts on the first request and goes
+after ten idle minutes), makes an API key and runs the tests with it; the test pictures are small PNGs the tests make.
+By hand, against upstream's lab server (`lab/immich-server/`):
 
 ```sh
 set -a; . lab/immich-server/.env.local; set +a

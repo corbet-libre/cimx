@@ -2,8 +2,24 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "d980d1d6ade20d9337e9d9d7076a8b625bfe00eb3a381066591b3463f25deb47",
+  "manifest_sha256": "7d6132d7b2b1c8ebd875230b9c4cf4c095b7de0306d75a1d9a0337d20e6c7728",
   "jobs": {
+    "contract": {
+      "job": "contract",
+      "scheduler": "forgejo",
+      "checks": [
+        "contract"
+      ],
+      "workflow": "contract",
+      "command": [
+        "ccid:run-declared-checks"
+      ],
+      "runs_on": "linux",
+      "events": [
+        "manual"
+      ],
+      "archive_inputs": true
+    },
     "verify": {
       "job": "verify",
       "scheduler": "forgejo",

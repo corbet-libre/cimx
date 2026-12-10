@@ -18,5 +18,19 @@ checks = ["test"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
+# The contract tests against a disposable Gallery on the runner's host (infra hosts/nixnas-cimxtest.nix: socket-activated
+# on 127.0.0.1:2283, gone ten idle minutes after the run). By hand: they write to that server, never to a real one.
+[checks.contract]
+kind = "commands"
+cache = false
+commands = [["bash", ".ci/contract.sh"]]
+
+[jobs.contract]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["contract"]
+workflow = "contract"
+command = ["ccid:run-declared-checks"]
+
 [surface]
 upstream = [".github/**"]   # Immich Mount's own GitHub workflows, kept as they came

@@ -1,7 +1,7 @@
 //! Contract tests: cimx against a real, disposable Immich server, such as the one `lab/immich-server/ci.sh` starts.
 //!
-//! They create tags, albums and pictures, so they refuse to run unless the server is declared disposable. The upload
-//! test needs the lab's fixture cache (`lab/immich-server/fixtures.sh`). All `#[ignore]`d:
+//! They create tags, albums and pictures (small PNGs made here), so they refuse to run unless the server is declared
+//! disposable. All `#[ignore]`d. In CI, `.ci/contract.sh` runs them against a disposable server; by hand:
 //!
 //! ```sh
 //! set -a; . lab/immich-server/.env.local; set +a
@@ -16,7 +16,7 @@ use cimx::declaration::Declaration;
 use cimx::drive::Drive;
 use cimx::gallery::{create_tags, missing_tags, read_library};
 use cimx::layout::{build, tag_key, top_key};
-use immich_api::{AssetQuery, Client, Credential};
+use immich_api::{Client, Credential, UploadOutcome};
 use immich_mount_core::tree::{StoreError, Stored, TreeExtension};
 
 fn env(name: &str) -> String {
@@ -46,8 +46,15 @@ async fn declared_tags_are_created_once_and_tagged_pictures_land_in_their_folder
 
     let tags = client.tags().await.unwrap();
     let id_of = |value: &str| tags.iter().find(|tag| tag.value == value).unwrap().id.clone();
-    let pictures = client.search_assets(&AssetQuery::default(), 2, None).await.unwrap().assets;
-    let (deep, shallow) = (pictures[0].id.clone(), pictures[1].id.clone());
+    let mut uploaded = Vec::new();
+    for index in 1..=2 {
+        let file = unique_png(&format!("{run}-tags-{index}"));
+        match client.upload_asset(&file, &format!("tags-{run}-{index}.png"), chrono::Utc::now(), chrono::Utc::now()).await.unwrap() {
+            UploadOutcome::Created(id) => uploaded.push(id),
+            other => panic!("a new picture expected, got {other:?}"),
+        }
+    }
+    let (deep, shallow) = (uploaded[0].clone(), uploaded[1].clone());
     client.tag_assets_with(&[id_of(&top), id_of(&device)], std::slice::from_ref(&deep)).await.unwrap();
     client.tag_assets_with(&[id_of(&top)], std::slice::from_ref(&shallow)).await.unwrap();
 
@@ -63,19 +70,52 @@ async fn declared_tags_are_created_once_and_tagged_pictures_land_in_their_folder
     }
 }
 
-/// A JPEG from the lab's fixture cache with a unique trailer, so its checksum is new to the server.
-fn unique_jpeg(nonce: &str) -> PathBuf {
-    let cache = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../lab/immich-server/fixtures/cache");
-    let source = std::fs::read_dir(&cache)
-        .expect("the lab fixture cache exists after fixtures.sh")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|extension| extension == "jpg"))
-        .expect("a JPEG in the fixture cache");
-    let mut content = std::fs::read(source).unwrap();
-    content.extend_from_slice(format!("cimx-contract-{nonce}").as_bytes());
-    let path = std::env::temp_dir().join(format!("cimx-contract-{nonce}.jpg"));
-    std::fs::write(&path, content).unwrap();
+/// A small PNG whose pixels come from `nonce`, so its checksum is new to the server. Stored deflate blocks: no
+/// compression library needed.
+fn unique_png(nonce: &str) -> PathBuf {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    fn chunk(kind: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
+        let typed = [kind, data].concat();
+        out.extend_from_slice(&typed);
+        out.extend_from_slice(&crc32(&typed).to_be_bytes());
+        out
+    }
+    let (width, height) = (16u32, 16u32);
+    let seed: Vec<u8> = nonce.bytes().chain(std::iter::repeat(0x5a)).take(64).collect();
+    let mut raw = Vec::new();
+    for row in 0..height {
+        raw.push(0); // no filter
+        for column in 0..width {
+            let index = (row * width + column) as usize;
+            raw.extend_from_slice(&[seed[index % seed.len()], (row * 16) as u8, (column * 16) as u8]);
+        }
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    let mut zlib = vec![0x78, 0x01, 0x01];
+    zlib.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+    zlib.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut header = width.to_be_bytes().to_vec();
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let png = [b"\x89PNG\r\n\x1a\n".to_vec(), chunk(b"IHDR", &header), chunk(b"IDAT", &zlib), chunk(b"IEND", &[])].concat();
+    let path = std::env::temp_dir().join(format!("cimx-contract-{nonce}.png"));
+    std::fs::write(&path, png).unwrap();
     path
 }
 
@@ -95,20 +135,20 @@ async fn saving_into_folders_tags_refuses_or_adds_duplicates_and_makes_albums() 
     let modified = chrono::Utc::now();
 
     // A new picture gets exactly the folder's tags.
-    let first = unique_jpeg(&format!("{run}-1"));
-    let name = format!("first-{run}.jpg");
+    let first = unique_png(&format!("{run}-1"));
+    let name = format!("first-{run}.png");
     let deep = vec![shots_key.clone(), tag_key(&device)];
     let (shots_only, pics_only) = (vec![shots_key.clone()], vec![pics_key.clone()]);
     assert_eq!(drive.store(&deep, &first, &name, modified).await, Ok(Stored::Placed));
     // The same bytes again: refused where the folder refuses duplicates, given the tags where it adds them.
-    assert_eq!(drive.store(&shots_only, &first, "again.jpg", modified).await, Err(StoreError::Duplicate));
-    assert_eq!(drive.store(&pics_only, &first, "again.jpg", modified).await, Ok(Stored::Placed));
+    assert_eq!(drive.store(&shots_only, &first, "again.png", modified).await, Err(StoreError::Duplicate));
+    assert_eq!(drive.store(&pics_only, &first, "again.png", modified).await, Ok(Stored::Placed));
 
     // A folder made in the tree is an album, made in Immich with its first picture, where it was made.
     let album_name = format!("Trip {run}");
     let part = drive.make_folder(&pics_only, &album_name).unwrap();
-    let second = unique_jpeg(&format!("{run}-2"));
-    assert_eq!(drive.store(&[pics_key.clone(), part], &second, &format!("second-{run}.jpg"), modified).await, Ok(Stored::Placed));
+    let second = unique_png(&format!("{run}-2"));
+    assert_eq!(drive.store(&[pics_key.clone(), part], &second, &format!("second-{run}.png"), modified).await, Ok(Stored::Placed));
 
     let library = read_library(&client, false).await.unwrap();
     let layout = build(&declaration, &library);
@@ -116,7 +156,7 @@ async fn saving_into_folders_tags_refuses_or_adds_duplicates_and_makes_albums() 
     let first_id = id_named(&name);
     assert_eq!(layout.paths_of(&first_id), [pics_only.clone(), deep.clone()]);
     let album = library.albums.iter().find(|album| album.name == album_name).expect("the album was made");
-    let second_id = id_named(&format!("second-{run}.jpg"));
+    let second_id = id_named(&format!("second-{run}.png"));
     assert_eq!(album.asset_ids.len(), 1);
     assert_eq!(album.asset_ids[0], second_id);
     assert_eq!(layout.paths_of(&second_id), [vec![pics_key.clone(), format!("a:{}", album.id)]]);
@@ -125,4 +165,11 @@ async fn saving_into_folders_tags_refuses_or_adds_duplicates_and_makes_albums() 
     for tag in client.tags().await.unwrap().into_iter().filter(|tag| [&shots, &pics, &device].contains(&&tag.value)) {
         client.delete_tag(&tag.id).await.unwrap();
     }
+}
+
+#[test]
+fn the_test_pictures_are_distinct_files_with_a_png_signature() {
+    let (first, second) = (std::fs::read(unique_png("selfcheck-a")).unwrap(), std::fs::read(unique_png("selfcheck-b")).unwrap());
+    assert!(first.starts_with(b"\x89PNG\r\n\x1a\n") && first.ends_with(&[0xae, 0x42, 0x60, 0x82]));
+    assert_ne!(first, second);
 }
