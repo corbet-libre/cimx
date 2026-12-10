@@ -8,3 +8,4 @@ pub mod declaration;
 pub mod drive;
 pub mod gallery;
 pub mod layout;
+pub mod status;

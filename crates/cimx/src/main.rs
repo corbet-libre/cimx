@@ -62,6 +62,19 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// The drive's state as JSON with stable field names, for a reporter: mounted, online, the outbox, failed uploads,
+    /// empty albums waiting here, and with --hunt the hunt's counts. Needs no declaration unless --hunt is given.
+    Status {
+        /// The drive's mount point.
+        #[arg(long)]
+        mount: Option<PathBuf>,
+        /// The drive's state folder; by default the one of the server's account in the drive's data folder.
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Also read the library and count the hunt's findings (needs the server, a key and the declaration).
+        #[arg(long)]
+        hunt: bool,
+    },
     /// Rename a declared tag in Immich, and print the declaration as it must then read. A dry run unless --apply is
     /// given.
     Rename {
@@ -90,11 +103,14 @@ fn run(cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
+    if let Command::Status { mount, state, hunt } = &cli.command {
+        return status(&cli, mount.as_deref(), state.as_deref(), *hunt);
+    }
     let declaration = Declaration::read(cli.declaration.as_deref().context("no declaration: give --declaration or CIMX_DECLARATION")?)?;
     let client = client(cli.server.as_deref(), cli.key_file.as_deref())?;
     let runtime = tokio::runtime::Runtime::new()?;
     match cli.command {
-        Command::Check { .. } => unreachable!("answered above"),
+        Command::Check { .. } | Command::Status { .. } => unreachable!("answered above"),
         Command::Apply { apply } => {
             let missing = runtime.block_on(missing_tags(&client, &declaration))?;
             let created = if apply { runtime.block_on(create_tags(&client, &missing))? } else { 0 };
@@ -209,6 +225,30 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn status(cli: &Cli, mount: Option<&Path>, state: Option<&Path>, hunt: bool) -> Result<()> {
+    let data = cimx::status::data_directory();
+    let state = match (state, cli.server.as_deref()) {
+        (Some(state), _) => state.to_path_buf(),
+        (None, Some(server)) => {
+            let url = Client::new(server, None, USER_AGENT)?.api_url().clone();
+            data.join("cimx").join(cimx::status::account_name(url.host_str(), url.port_or_known_default()))
+        }
+        (None, None) => bail!("no state folder: give --state, or --server to find the account's"),
+    };
+    let mut report = cimx::status::local(&state, &data.join("not-uploaded"), mount);
+    if let Some(server) = cli.server.as_deref() {
+        let runtime = tokio::runtime::Runtime::new()?;
+        report.online = Some(runtime.block_on(Client::new(server, None, USER_AGENT)?.ping()).is_ok());
+        if hunt {
+            let declaration = Declaration::read(cli.declaration.as_deref().context("--hunt needs the declaration")?)?;
+            let library = runtime.block_on(read_library(&client(cli.server.as_deref(), cli.key_file.as_deref())?, true))?;
+            report.hunt = Some(cimx::status::hunt_counts(&build(&declaration, &library).findings));
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 

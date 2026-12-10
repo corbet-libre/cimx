@@ -96,7 +96,13 @@ cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands
 cimx where -d layout.toml <asset id>    # every path a picture shows at
 cimx rmdir -d layout.toml screenshots/laptop [--apply]   # what deleting that folder does (dry run), or do it
 cimx rename -d layout.toml laptop notebook [--apply]     # the declaration after a tag rename, or rename it in Immich
+cimx status --mount ~/images [--state DIR] [--hunt]      # the drive's state as JSON, for a reporter
 ```
+
+`cimx status` prints one JSON object whose field names stay: `schema` (1), `mounted`, `online`, `outbox_waiting`,
+`outbox_failed`, `uploads_failed`, `renames_in_flight`, `pending_albums`, `hunt` (counts by fault, with `--hunt`),
+`describe_units_used`, `describe_units_ceiling`. A field that cannot be known is `null`, never missing; new fields
+may be added, a changed meaning is a new `schema`.
 
 The server and an API key come from `--server` and `--key-file` (a file readable by its owner only), or
 `CIMX_SERVER` and `CIMX_KEY_FILE`; the declaration from `-d` or `CIMX_DECLARATION`. `--json` prints JSON. The key
