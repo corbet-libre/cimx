@@ -1,6 +1,14 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# The GNOME, KDE and Apple front ends (and the desktop pieces they share) stay in the tree but
+# are not built by default: a plain `cargo build`, `clippy` or `test` covers the drive only.
+default-members = [
+    "crates/immich-api",
+    "crates/immich-mount-core",
+    "crates/immich-mount-linux",
+    "crates/immich-mount",
+]
 
 [workspace.package]
 version = "0.0.0"          # CI-stamped from commit history; never hand-bump (AGENTS.md, Versioning)

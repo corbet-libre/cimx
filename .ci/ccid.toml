@@ -1,0 +1,22 @@
+schema = 1
+project = "cimx"
+
+[render]
+render_schema = 3
+
+# Clippy with warnings denied and the tests of the default members: the drive and cimx. The GNOME, KDE and Apple front
+# ends are not default members. Upstream has no rustfmt gate, so none here either. The contract tests need a
+# disposable Immich server and run by hand (README.md, "Building and testing").
+[checks.test]
+kind = "cargo"
+actions = ["clippy", "test"]
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+
+[surface]
+upstream = [".github/**"]   # Immich Mount's own GitHub workflows, kept as they came
