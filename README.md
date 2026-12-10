@@ -40,8 +40,8 @@ Upstream's licence, notices and credits are kept as they came. Per-file declarat
 
 A TOML file. Tags are plain labels, never paths. A top folder stands for one tag (its name, or `tag`); `levels`
 names the kind of tag of each level below it, from the top down. Every declared value shows as a folder, even when
-empty. `delete` (`picture` or `tag`) and `duplicates` (`add` or `refuse`) say what deleting a file and putting in a
-file the library already holds will do there; they are read and checked, and the drive is read-only for now.
+empty. `duplicates` (`add`, the default, or `refuse`) says what putting in a file the library already holds does
+there; `delete` (`picture` or `tag`) says what deleting a file will do (read and checked; deleting is not built yet).
 
 ```toml
 [kinds.device]
@@ -91,7 +91,22 @@ needs `tag.read`, `asset.read`, `album.read` and `user.read`, and `tag.create` f
 
 The drive shows the tree once `layout.file` points at the declaration
 (`immich-mount configure set layout.file ~/layout.toml`): the root then holds the declared folders instead of the
-sections, and every folder is read-only.
+sections.
+
+### Saving into the tree
+
+| You do | What happens |
+|---|---|
+| Save or copy a picture into a folder | It is uploaded and gets exactly that folder's tags: in `screenshots/laptop/2026`, the tags `screenshots`, `laptop` and `2026`; in `screenshots/laptop`, only the first two. `close()` returns once the server has it |
+| Save a picture the library already has | `duplicates = "add"`: the existing picture gets the folder's tags. `"refuse"`: the save fails with "File exists". A picture back from the trash counts as new |
+| Save under a temporary name and rename it (`.part`, `.tmp`, `.temp`, `.crdownload`, `~`, and GIO's and rsync's names) | Held until it has its final name, then uploaded once |
+| Make a folder in a tag folder | It is an album, placed where it was made. Until its first picture it exists only on this computer; that picture makes the album in Immich. A name a folder there already has is refused, a declared tag folder's included. No folders at the root, none inside an album |
+| Save a picture into an album folder | Uploaded, given the tags of the album's place, and added to the album |
+| Save while the server cannot be reached | The file waits in an outbox in the drive's data folder, written to disk before `close()` returns, and goes up when the server is back (oldest first); one the server then refuses is kept in `outbox/failed/`. Folders are refused while offline |
+| Save a file that is not a photo or video | Refused before a byte is copied ("Operation not supported") |
+| Save `desktop.ini`, `.DS_Store`, `Thumbs.db` or `._*` | Accepted and thrown away: nothing is uploaded, nothing is shown |
+
+Deleting, moving, copying inside the drive and renaming are refused for now.
 
 ### Building and testing
 

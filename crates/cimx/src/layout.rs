@@ -258,6 +258,53 @@ fn placements<'a>(declaration: &Declaration, folder: &'a TopFolder, picture: &Pi
     Ok(paths)
 }
 
+/// What a folder of the tree receives a file into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// The folder itself: the file gets its tags.
+    Folder,
+    /// An album: the file gets the tags of the album's place and joins it.
+    Album(String),
+    /// An album made on this host and still empty, by name: the first file makes it.
+    Pending(String),
+}
+
+/// Where a file put into a folder goes: its top folder, the tags it gets (the top folder's first), and its target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place<'a> {
+    pub folder: &'a TopFolder,
+    pub tags: Vec<String>,
+    pub target: Target,
+}
+
+pub fn pending_key(name: &str) -> String {
+    format!("p:{name}")
+}
+
+/// The place of the folder at `path`, if it is one of the tree's folders: a top folder, a declared value of each next
+/// level, and at most one album (a real or a pending one) at the end. `None` for the root and anything else.
+pub fn place_of<'a>(declaration: &'a Declaration, path: &[String]) -> Option<Place<'a>> {
+    let (top, rest) = path.split_first()?;
+    let folder = declaration.folders.iter().find(|folder| top_key(folder) == *top)?;
+    let mut place = Place { folder, tags: vec![folder.tag().to_owned()], target: Target::Folder };
+    for (index, part) in rest.iter().enumerate() {
+        if place.target != Target::Folder {
+            return None;
+        }
+        match part.split_once(':')? {
+            ("t", value) => {
+                let kind = folder.levels.get(index)?;
+                declaration.kinds[kind].tags.iter().any(|tag| tag == value).then_some(())?;
+                place.tags.push(value.to_owned());
+            }
+            ("a", album_id) => place.target = Target::Album(album_id.to_owned()),
+            ("p", name) => place.target = Target::Pending(name.to_owned()),
+            _ => return None,
+        }
+    }
+    Some(place)
+}
+
 /// A path as the declaration names it (tag values and folder names, album ids for albums), for messages.
 pub fn shown_path(declaration: &Declaration, path: &[String]) -> String {
     path.iter()
@@ -456,6 +503,20 @@ mod tests {
         let names = immich_mount_core::tree::extension_names(&extension, &HashMap::from([("a:x".to_owned(), "2026".to_owned())]));
         assert_eq!(names["t:2026"], "2026");
         assert_eq!(names["a:x"], "2026 (2)");
+    }
+
+    #[test]
+    fn a_folder_path_gives_the_tags_and_the_target_of_a_file_put_there() {
+        let declaration = declaration();
+        let place = place_of(&declaration, &path(&["f:screenshots", "t:laptop"])).unwrap();
+        assert_eq!((place.folder.name.as_str(), place.tags.clone(), place.target), ("screenshots", vec!["screenshots".to_owned(), "laptop".to_owned()], Target::Folder));
+        let album = place_of(&declaration, &path(&["f:screenshots", "t:laptop", "a:trip"])).unwrap();
+        assert_eq!((album.tags.len(), album.target), (2, Target::Album("trip".into())));
+        assert_eq!(place_of(&declaration, &path(&["f:photos", "p:Trip"])).unwrap().target, Target::Pending("Trip".into()));
+        assert_eq!(place_of(&declaration, &path(&["f:wallpapers"])).unwrap().tags, ["wallpaper"]);
+        for wrong in [&[][..], &["f:none"], &["f:screenshots", "t:2026"], &["f:photos", "t:laptop"], &["f:photos", "a:x", "a:y"], &["f:photos", "x"]] {
+            assert!(place_of(&declaration, &path(wrong)).is_none(), "{wrong:?}");
+        }
     }
 
     #[test]

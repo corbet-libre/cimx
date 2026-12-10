@@ -306,6 +306,11 @@ impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
         }
     }
 
+    /// The extension that lays out the root, if any.
+    pub fn extension(&self) -> Option<&Arc<dyn TreeExtension>> {
+        self.extension.as_ref()
+    }
+
     /// The tree with its root laid out by `extension` instead of the sections and the Upload folder.
     pub fn with_extension(mut self, extension: Arc<dyn TreeExtension>) -> Self {
         self.extension = Some(extension);
@@ -841,13 +846,63 @@ pub struct ExtensionListing {
     pub assets: Vec<Asset>,
 }
 
-/// Lays out the tree below the root from the library, in place of the sections.
+/// What became of a file put into an extension's folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stored {
+    /// It is in the library, in the folder.
+    Placed,
+    /// The server could not be reached: it waits on local storage and goes up once the server is back.
+    Queued,
+}
+
+/// Why an extension did not take a file or a folder.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StoreError {
+    #[error("this folder takes no such change")]
+    NotHere,
+    #[error("the name is taken")]
+    Exists,
+    #[error("the library has this picture already, and this folder refuses duplicates")]
+    Duplicate,
+    #[error("the server refused the file: {0}")]
+    Rejected(String),
+    #[error("{0}")]
+    Source(SourceError),
+    #[error("the local file: {0}")]
+    LocalFile(String),
+}
+
+/// Lays out the tree below the root from the library, in place of the sections, and may take files and folders.
 pub trait TreeExtension: Send + Sync {
     /// The folder at `path`, the key parts from the root down (empty for the root). `NotFound` for a path it does not
     /// lay out.
     fn list<'a>(&'a self, path: &'a [String]) -> futures_util::future::BoxFuture<'a, Result<ExtensionListing, SourceError>>;
     /// Forget what was read from the library, because it changed.
     fn forget(&self);
+    /// Whether files may be put into the folder at `path`.
+    fn takes_files(&self, _path: &[String]) -> bool {
+        false
+    }
+    /// Whether a file of this name is accepted and thrown away unread (the files desktops leave beside pictures).
+    fn swallows(&self, _name: &str) -> bool {
+        false
+    }
+    /// Put the written file `file`, named `name`, into the folder at `path`.
+    fn store<'a>(
+        &'a self,
+        _path: &'a [String],
+        _file: &'a std::path::Path,
+        _name: &'a str,
+        _modified: DateTime<Utc>,
+    ) -> futures_util::future::BoxFuture<'a, Result<Stored, StoreError>> {
+        Box::pin(async { Err(StoreError::NotHere) })
+    }
+    /// Make a folder named `name` in the folder at `path`; its key part.
+    fn make_folder(&self, _path: &[String], _name: &str) -> Result<String, StoreError> {
+        Err(StoreError::NotHere)
+    }
+    /// The server became reachable (`true`) or not (`false`), as the mount's poll sees it.
+    fn connection(&self, _online: bool) {}
 }
 
 /// The names of one extension folder's entries, by folder key and Asset id. Files are named by their original names;

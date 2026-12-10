@@ -74,9 +74,16 @@ impl MediaTypes {
         }
     }
 
-    /// GIO's `.goutputstream-XXXXXX`, and rsync's `.<name>.<6 characters>` around an accepted name.
+    /// GIO's `.goutputstream-XXXXXX`, rsync's `.<name>.<6 characters>` around an accepted name, and an accepted name
+    /// with the suffix a program saves under before it renames the file to its real name (`IMG_1.JPG.part`, `.tmp`,
+    /// `.temp`, `.crdownload`, `~`).
     fn is_temporary_name(&self, name: &str) -> bool {
         if name.starts_with(".goutputstream-") {
+            return true;
+        }
+        let lowered = name.to_ascii_lowercase();
+        let saving = [".part", ".tmp", ".temp", ".crdownload", "~"].iter().find_map(|suffix| lowered.strip_suffix(suffix).map(|base| &name[..base.len()]));
+        if saving.is_some_and(|base| self.accepts(base) && !base.starts_with("._")) {
             return true;
         }
         let Some(inner) = name.strip_prefix('.') else { return false };
@@ -430,6 +437,10 @@ mod tests {
         assert_eq!(media.admission(".IMG_0001.JPG"), Admission::Upload, "a hidden photo is still a photo");
         assert_eq!(media.admission("._IMG_0001.JPG"), Admission::Refused, "a Mac's AppleDouble companion");
         assert_eq!(media.admission(".._IMG_0001.JPG.Xy12Za"), Admission::Refused, "nor rsync's name for one");
+        assert_eq!(media.admission("IMG_0001.JPG.part"), Admission::Staged, "saved under a temporary name, then renamed");
+        assert_eq!(media.admission("render.png.TMP"), Admission::Staged);
+        assert_eq!(media.admission("shot.png~"), Admission::Staged);
+        assert_eq!(media.admission("notes.txt.part"), Admission::Refused, "only around a name that would upload");
         assert_eq!(media.admission(".hidden-notes"), Admission::Refused, "never staged and then dropped");
         assert_eq!(media.admission(".notes.txt.Ab12Cd"), Admission::Refused);
         assert_eq!(media.admission("notes.txt"), Admission::Refused);

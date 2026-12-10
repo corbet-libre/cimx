@@ -21,7 +21,7 @@ use fuser::{
 use immich_mount_core::content::{BlockCache, ContentSource};
 use immich_mount_core::settings::DEFAULT_MOUNT_NAME;
 use immich_mount_core::source::{LibrarySource, SourceError, ThumbnailSource};
-use immich_mount_core::tree::{Entry, EntryKind, NameMemory, NodeKey, Tree};
+use immich_mount_core::tree::{Entry, EntryKind, NameMemory, NodeKey, StoreError, Tree, TreeExtension};
 use immich_mount_core::folder_uploads::FolderUploads;
 use immich_mount_core::uploads::{completeness, Admission, Completeness, MediaTypes, UploadError, UploadTarget, Uploaded};
 
@@ -566,7 +566,27 @@ where
     /// The error for changing something other than the files being uploaded: in Upload, what it does not take (a
     /// folder, a link) is not permitted; everywhere else the mount is a read-only view of the library.
     fn refusal(&self, folder: &NodeKey) -> Errno {
-        if self.uploads.is_some() && is_upload_folder(folder) { Errno::EPERM } else { Errno::EROFS }
+        if self.takes_files(folder) { Errno::EPERM } else { Errno::EROFS }
+    }
+
+    /// Whether new files may be put into `folder`: Upload and the folders copied into it, and an extension's folders
+    /// that take files. Never without uploads.
+    fn takes_files(&self, folder: &NodeKey) -> bool {
+        self.uploads.is_some()
+            && match folder {
+                NodeKey::Extension(path) => self.tree.extension().is_some_and(|extension| extension.takes_files(path)),
+                other => is_upload_folder(other),
+            }
+    }
+
+    /// The extension, with the key path of `folder` when it lays that folder out (the root included).
+    fn extension_at(&self, folder: &NodeKey) -> Option<(Arc<dyn TreeExtension>, Vec<String>)> {
+        let extension = self.tree.extension()?.clone();
+        match folder {
+            NodeKey::Root => Some((extension, Vec::new())),
+            NodeKey::Extension(path) => Some((extension, path.clone())),
+            _ => None,
+        }
     }
 
     fn parent_folder(&self, parent: INodeNo) -> Result<(NodeKey, PathBuf), Errno> {
@@ -605,6 +625,17 @@ fn note_folder(folders: &Mutex<FolderUploads>, folder: &NodeKey, note: impl FnOn
 
 fn staged_kind(file: &StagedFile) -> EntryKind {
     EntryKind::File { asset_id: String::new(), size: Some(file.size), modified: chrono::DateTime::<chrono::Utc>::from(file.modified) }
+}
+
+/// The error a program sees for a file or folder an extension did not take.
+fn errno_for_store(error: &StoreError) -> Errno {
+    match error {
+        StoreError::NotHere => Errno::EPERM,
+        StoreError::Exists | StoreError::Duplicate => Errno::EEXIST,
+        StoreError::Rejected(_) => Errno::ENOTSUP,
+        StoreError::Source(source) => errno_for(source),
+        StoreError::LocalFile(_) => Errno::EIO,
+    }
 }
 
 /// The error a program sees on `close()` for a failed upload.
@@ -647,6 +678,27 @@ where
     let modified = chrono::DateTime::<chrono::Utc>::from(pending.modified);
     // The close waits for the upload, so the kernel's request limit, where set, bounds it too.
     let limit = within(UPLOAD_LIMIT, 1);
+    // A file put into an extension's folder is the extension's to store: uploaded with that folder's place, or kept
+    // for later while the server cannot be reached.
+    if let (NodeKey::Extension(folder_path), Some(extension)) = (&pending.folder, tree.extension()) {
+        let result = match tokio::time::timeout(limit, extension.store(folder_path, &pending.path, &pending.name, modified)).await {
+            Ok(Ok(stored)) => {
+                log::info!("{name}: {stored:?}");
+                tree.invalidate(&pending.folder);
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                log::warn!("{name} was not stored: {error}");
+                Err(errno_for_store(&error).code())
+            }
+            Err(_) => {
+                log::warn!("storing {name} took longer than {} s", limit.as_secs());
+                Err(libc::EIO)
+            }
+        };
+        staging.finish_upload(pending, result);
+        return result;
+    }
     let outcome = {
         let upload = target.upload(&pending.path, &pending.name, modified);
         tokio::pin!(upload);
@@ -1083,7 +1135,8 @@ where
                     let child = table.assign(MountNode::Tree(folder), EntryKind::Folder, folder_path.join(&name), false);
                     listing.push((child, FileType::Directory, name));
                 }
-                for (id, file) in staged {
+                let listed: HashSet<String> = listing.iter().map(|(_, _, name)| name.clone()).collect();
+                for (id, file) in staged.into_iter().filter(|(_, file)| !listed.contains(&file.name)) {
                     let child = table.assign(MountNode::Staged(id), staged_kind(&file), folder_path.join(&file.name), false);
                     listing.push((child, FileType::RegularFile, file.name));
                 }
@@ -1149,8 +1202,14 @@ where
             return reply.ok();
         }
         let record = self.inodes.lock().expect("inode table lock").record(inode.0);
-        if let (Some(InodeRecord { node: MountNode::Staged(_), .. }), Some(uploads)) = (record, &self.uploads) {
+        if let (Some(InodeRecord { node: MountNode::Staged(id), .. }), Some(uploads)) = (record, &self.uploads) {
             uploads.staging.release(handle.0);
+            // A file an extension swallows goes once its writer is done: it was never meant for the library.
+            if let Some(file) = uploads.staging.get(id) {
+                if !file.has_open_writer() && self.extension_at(&file.folder).is_some_and(|(extension, _)| extension.swallows(&file.name)) {
+                    let _ = uploads.staging.remove(id);
+                }
+            }
         }
         reply.ok();
     }
@@ -1160,13 +1219,15 @@ where
             Ok(found) => found,
             Err(errno) => return reply.error(errno),
         };
-        let Some(uploads) = self.uploads.as_ref().filter(|_| is_upload_folder(&folder)) else {
+        let Some(uploads) = self.uploads.as_ref().filter(|_| self.takes_files(&folder)) else {
             return reply.error(Errno::EROFS);
         };
         let Some(name) = name.to_str().map(str::to_owned) else {
             return reply.error(Errno::EINVAL);
         };
-        let admission = uploads.media.admission(&name);
+        // A file an extension swallows is staged as if under a temporary name, so it is never uploaded.
+        let swallowed = self.extension_at(&folder).is_some_and(|(extension, _)| extension.swallows(&name));
+        let admission = if swallowed { Admission::Staged } else { uploads.media.admission(&name) };
         if admission == Admission::Refused {
             // Refused before a byte is copied: not an image or video Immich takes (SPEC.md, "Uploads").
             note_folder(&uploads.folders, &folder, FolderUploads::not_uploaded);
@@ -1294,7 +1355,7 @@ where
         if flags.contains(RenameFlags::RENAME_EXCHANGE) || flags.contains(RenameFlags::RENAME_WHITEOUT) {
             return reply.error(Errno::EINVAL);
         }
-        if !is_upload_folder(&new_folder) {
+        if !self.takes_files(&new_folder) {
             return reply.error(Errno::EROFS);
         }
         let admission = uploads.media.admission(&new_name);
@@ -1357,7 +1418,7 @@ where
         let Some(record) = self.inodes.lock().expect("inode table lock").record(inode.0) else { return reply.error(Errno::ENOENT) };
         let writable = match (&record.node, &record.kind) {
             (MountNode::Staged(_), _) => true,
-            (MountNode::Tree(key), EntryKind::Folder) => self.uploads.is_some() && is_upload_folder(key),
+            (MountNode::Tree(key), EntryKind::Folder) => self.takes_files(key),
             _ => false,
         };
         let searchable = matches!(record.kind, EntryKind::Folder);
@@ -1422,6 +1483,19 @@ where
             Ok(found) => found,
             Err(errno) => return reply.error(errno),
         };
+        // In an extension's folders, the extension makes it (an album, for the tag tree).
+        if let (Some((extension, path)), Some(_)) = (self.extension_at(&folder), &self.uploads) {
+            let Some(name) = name.to_str() else { return reply.error(Errno::EINVAL) };
+            return match extension.make_folder(&path, name) {
+                Ok(part) => {
+                    self.tree.invalidate(&folder);
+                    let node = MountNode::Tree(NodeKey::Extension([path, vec![part]].concat()));
+                    let inode = self.inodes.lock().expect("inode table lock").assign(node.clone(), EntryKind::Folder, folder_path.join(name), true);
+                    reply.entry(&Duration::ZERO, &self.attributes(inode, &node, &EntryKind::Folder), self.generation)
+                }
+                Err(error) => reply.error(errno_for_store(&error)),
+            };
+        }
         let Some(uploads) = self.uploads.as_ref().filter(|_| is_upload_folder(&folder)) else {
             return reply.error(self.refusal(&folder));
         };

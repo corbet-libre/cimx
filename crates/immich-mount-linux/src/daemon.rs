@@ -404,6 +404,8 @@ async fn follow_changes<Source, Names>(
     // A poll can take up to its 25-second limit; the next one then waits a full interval, rather than following at
     // once to catch up.
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first poll tells an extension whether the server is there, so it can send what waited while it was not.
+    let mut told = false;
     loop {
         interval.tick().await;
         let outcome = source.changes(tree.watched()).await;
@@ -414,6 +416,10 @@ async fn follow_changes<Source, Names>(
             Err(SourceError::SignedOut) => State::SignedOut,
             Err(_) => previous,
         };
+        if let Some(extension) = tree.extension().filter(|_| current != previous || !told) {
+            extension.connection(current == State::Online);
+            told = true;
+        }
         if current != previous {
             *state.lock().expect("state lock") = current;
             let message = match current {

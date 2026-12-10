@@ -543,7 +543,7 @@ line only (the server, the apps left out of Show in, the headless credential fil
 | `crosslink.hidden` | ids separated by `;` | none | The apps left out of Show in *app*, by desktop entry id (`org.example.Photos.desktop`) or bundle id; the apps show a switch per app found instead |
 | `updates.check` | bool | `true` | Tell, once per version, when a new release is out: a notification and a line on the tray's menu (ARCHITECTURE.md, "Updates on Linux"). Only packages from the download page look; Homebrew's installs are left to `brew upgrade`. Linux only: the Mac app has Sparkle's own setting |
 | `credential.file` | path | none | Headless only: a 0600 file holding the credential |
-| `layout.file` | path | none | A cimx declaration: the root shows its folders, laid out by tags, read-only (README.md, "cimx") |
+| `layout.file` | path | none | A cimx declaration: the root shows its folders, laid out by tags; files saved there are uploaded with the folder's tags (README.md, "cimx") |
 
 The config file carries a format version; older files are migrated once on load.
 

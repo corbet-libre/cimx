@@ -22,7 +22,7 @@ fn is_shown(asset: &immich_api::Asset) -> bool {
     !asset.is_trashed && matches!(asset.visibility, Visibility::Timeline | Visibility::Archive)
 }
 
-fn to_asset(asset: immich_api::Asset) -> Asset {
+pub(crate) fn to_asset(asset: immich_api::Asset) -> Asset {
     Asset {
         id: asset.id,
         original_file_name: asset.original_file_name,
