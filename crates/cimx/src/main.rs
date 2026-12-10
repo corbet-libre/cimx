@@ -44,10 +44,26 @@ struct Cli {
 enum Command {
     /// Check a declaration and print the tree skeleton it defines. Needs no server.
     Check { file: PathBuf },
-    /// Create the declared tags Immich does not have. A dry run unless --apply is given.
+    /// Create the declared tags Immich does not have, and with --keeper the Gallery workflows that wake the keeper at
+    /// that URL. A dry run unless --apply is given.
     Apply {
         #[arg(long)]
         apply: bool,
+        /// The keeper's address, as the Gallery reaches it (`http://host:port/`).
+        #[arg(long)]
+        keeper: Option<String>,
+    },
+    /// Tag what the tree cannot place yet (rules, album places, complete folders from the pictures' own data), once;
+    /// with --serve, as a helper woken by HTTP requests on the socket systemd passes (or --listen), ending when idle.
+    Keep {
+        #[arg(long)]
+        serve: bool,
+        /// Without a socket from systemd: the address to listen on.
+        #[arg(long)]
+        listen: Option<String>,
+        /// Seconds without a request after which the helper ends.
+        #[arg(long, default_value_t = 60)]
+        idle: u64,
     },
     /// List pictures and albums whose tags keep them out of the tree.
     Hunt,
@@ -111,9 +127,32 @@ fn run(cli: Cli) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     match cli.command {
         Command::Check { .. } | Command::Status { .. } => unreachable!("answered above"),
-        Command::Apply { apply } => {
+        Command::Keep { serve, listen, idle } => {
+            if !serve {
+                let done = runtime.block_on(cimx::keep::pass(&client, &declaration))?;
+                println!("{}", serde_json::to_string_pretty(&done)?);
+                return Ok(());
+            }
+            let listener = match (cimx::keep::socket_from_systemd(), listen) {
+                (Some(socket), _) => socket,
+                (None, Some(address)) => std::net::TcpListener::bind(&address).with_context(|| format!("cannot listen on {address}"))?,
+                (None, None) => bail!("no socket from systemd and no --listen"),
+            };
+            listener.set_nonblocking(true)?;
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener)?;
+                cimx::keep::serve(listener, client.clone(), declaration.clone(), std::time::Duration::from_secs(idle)).await;
+                Ok::<_, anyhow::Error>(())
+            })?;
+        }
+        Command::Apply { apply, keeper } => {
             let missing = runtime.block_on(missing_tags(&client, &declaration))?;
             let created = if apply { runtime.block_on(create_tags(&client, &missing))? } else { 0 };
+            if let Some(url) = &keeper {
+                for line in runtime.block_on(cimx::gallery::keeper_workflows(&client, url, apply))? {
+                    eprintln!("{line}");
+                }
+            }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "missing": missing, "applied": apply, "created": created }))?);
             } else {

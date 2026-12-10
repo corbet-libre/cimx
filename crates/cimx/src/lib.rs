@@ -7,5 +7,6 @@
 pub mod declaration;
 pub mod drive;
 pub mod gallery;
+pub mod keep;
 pub mod layout;
 pub mod status;

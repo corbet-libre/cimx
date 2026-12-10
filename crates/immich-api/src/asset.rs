@@ -148,6 +148,9 @@ pub struct Asset {
     pub file_size: Option<u64>,
     pub city: Option<String>,
     pub country: Option<String>,
+    /// The camera's make and model from the file's metadata, when it has them.
+    pub make: Option<String>,
+    pub model: Option<String>,
     /// Video length in milliseconds; `None` for images.
     pub duration_ms: Option<u64>,
     pub stack_id: Option<String>,
@@ -186,6 +189,8 @@ struct ExifWire {
     file_size_in_byte: Option<u64>,
     city: Option<String>,
     country: Option<String>,
+    make: Option<String>,
+    model: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -274,6 +279,8 @@ impl AssetWire {
             file_size: exif.file_size_in_byte,
             city: non_blank(exif.city),
             country: non_blank(exif.country),
+            make: non_blank(exif.make),
+            model: non_blank(exif.model),
             duration_ms: self.duration.as_ref().and_then(DurationWire::to_milliseconds),
             stack_id: self.stack.and_then(|stack| non_blank(stack.id)),
             live_photo_video_id: non_blank(self.live_photo_video_id),

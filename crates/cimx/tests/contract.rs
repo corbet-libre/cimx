@@ -232,3 +232,56 @@ async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
         client.delete_tag(&tag.id).await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn the_keeper_tags_by_rules_fills_complete_folders_and_places_strays_and_its_workflows_are_declared() {
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let (shots, pics) = (format!("cxks{run}"), format!("cxkp{run}"));
+    let declaration = Declaration::parse(&format!(
+        "[kinds.year]\ntags = [\"2025\"]\nderive = \"year\"\n[kinds.month]\ntags = [\"02\"]\nderive = \"month\"\n\
+         [[folders]]\nname = \"{shots}\"\nlevels = [\"year\", \"month\"]\ncomplete = true\n[[folders]]\nname = \"{pics}\"\n\
+         [[rules]]\ntags = [\"{shots}\"]\nname = \"shot{run}\"\n"
+    ))
+    .unwrap();
+    let taken = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2025, 2, 3, 12, 0, 0).unwrap();
+    let upload = |file: PathBuf, name: String| {
+        let client = client.clone();
+        async move {
+            match client.upload_asset(&file, &name, taken, taken).await.unwrap() {
+                UploadOutcome::Created(id) => id,
+                other => panic!("a new picture expected, got {other:?}"),
+            }
+        }
+    };
+    let shot = upload(unique_png(&format!("{run}-keep-shot")), format!("shot{run}.png")).await;
+    let placed = upload(unique_png(&format!("{run}-keep-placed")), format!("placed{run}.png")).await;
+    let stray = upload(unique_png(&format!("{run}-keep-stray")), format!("stray{run}.png")).await;
+    let tags = client.upsert_tags(std::slice::from_ref(&pics)).await.unwrap();
+    client.tag_assets_with(&[tags[0].id.clone()], std::slice::from_ref(&placed)).await.unwrap();
+    let album = client
+        .create_album(&immich_api::NewAlbum { name: format!("Strays {run}"), asset_ids: vec![placed.clone(), stray.clone()], ..immich_api::NewAlbum::default() })
+        .await
+        .unwrap();
+
+    let done = cimx::keep::pass(&client, &declaration).await.unwrap();
+    assert!(done.pictures_tagged >= 2, "{done:?}");
+    let library = read_library(&client, false).await.unwrap();
+    let tags_of = |id: &str| library.pictures.get(id).map(|picture| picture.tags.clone()).unwrap_or_default();
+    assert!(["2025", "02", shots.as_str()].iter().all(|tag| tags_of(&shot).contains(*tag)), "{:?}", tags_of(&shot));
+    assert!(tags_of(&stray).contains(&pics), "the stray takes the album's place");
+    let layout = build(&declaration, &library);
+    assert_eq!(layout.paths_of(&shot), [vec![top_key(&declaration.folders[0]), tag_key("2025"), tag_key("02")]]);
+
+    let url = "http://127.0.0.1:1/";
+    let first = cimx::gallery::keeper_workflows(&client, url, true).await.unwrap();
+    assert!(first.iter().all(|line| line.ends_with("created") || line.ends_with("as declared")), "{first:?}");
+    let again = cimx::gallery::keeper_workflows(&client, url, false).await.unwrap();
+    assert!(again.iter().all(|line| line.ends_with("as declared")), "{again:?}");
+
+    client.delete_album(&album.id).await.unwrap();
+    for tag in client.tags().await.unwrap().into_iter().filter(|tag| [&shots, &pics].contains(&&tag.value)) {
+        client.delete_tag(&tag.id).await.unwrap();
+    }
+}

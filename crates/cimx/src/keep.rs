@@ -1,0 +1,295 @@
+//! The keeper: tags the library so the tree can place it. It only adds tags, never removes one and never deletes.
+//!
+//! - A picture without any top folder's tag that is in a placed album gets that album's place tags (a stray picture
+//!   added to an album in the app).
+//! - Otherwise, the first declared rule that matches it gives it its first tags (camera pictures, screenshots by name).
+//! - In a top folder declared `complete`, a picture missing a level's value gets it where the kind says how to read it
+//!   from the picture itself (`derive`: its year, its month, its camera).
+//!
+//! Albums made in the app need nothing: the tree places an album by its pictures. What the keeper cannot fix the
+//! hunt lists.
+
+use std::collections::BTreeSet;
+
+use chrono::Datelike;
+
+use crate::declaration::{Declaration, Derive, Rule};
+use crate::layout::{build, place_of, Picture, Library, Plan};
+
+/// The tags the keeper adds, as a plan (tags only).
+pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
+    let layout = build(declaration, library);
+    let top: Vec<&str> = declaration.folders.iter().map(|folder| folder.tag()).collect();
+    // Each placed album's place tags, by album id: the folder its subfolder is listed in.
+    let mut album_places: Vec<(String, Vec<String>)> = Vec::new();
+    for (path, _) in layout.listings.iter().filter(|(path, _)| path.last().is_some_and(|part| part.starts_with("a:"))) {
+        if let Some(place) = place_of(declaration, &path[..path.len() - 1]) {
+            album_places.push((path.last().expect("checked")[2..].to_owned(), place.tags));
+        }
+    }
+    album_places.sort();
+    let mut plan = Plan::default();
+    for (id, picture) in &library.pictures {
+        let mut tags = picture.tags.clone();
+        if !tags.iter().any(|tag| top.contains(&tag.as_str())) {
+            let in_album = library.albums.iter().filter(|album| album.asset_ids.contains(id)).find_map(|album| {
+                album_places.iter().find(|(album_id, _)| *album_id == album.id).map(|(_, tags)| tags.clone())
+            });
+            match in_album {
+                Some(place) => tags.extend(place),
+                None => {
+                    if let Some(rule) = declaration.rules.iter().find(|rule| matches(rule, picture)) {
+                        tags.extend(rule.tags.iter().cloned());
+                    }
+                }
+            }
+        }
+        complete(declaration, picture, &mut tags);
+        for tag in tags.difference(&picture.tags) {
+            plan.tag.entry(tag.clone()).or_default().insert(id.clone());
+        }
+    }
+    plan
+}
+
+fn matches(rule: &Rule, picture: &Picture) -> bool {
+    let camera = rule.camera.is_none_or(|wanted| wanted == picture.camera.is_some());
+    let name = rule.name.as_deref().is_none_or(|part| picture.asset.original_file_name.to_lowercase().contains(&part.to_lowercase()));
+    camera && name
+}
+
+/// Fill the levels of `complete` top folders the picture is in from what the picture says of itself, in order.
+fn complete(declaration: &Declaration, picture: &Picture, tags: &mut BTreeSet<String>) {
+    let folders: Vec<_> = declaration.folders.iter().filter(|folder| folder.complete && tags.contains(folder.tag())).collect();
+    for folder in folders {
+        for kind_name in &folder.levels {
+            let kind = &declaration.kinds[kind_name];
+            if kind.tags.iter().any(|value| tags.contains(value)) {
+                continue;
+            }
+            let taken = picture.asset.local_capture_time;
+            let value = match kind.derive {
+                Some(Derive::Year) => Some(format!("{:04}", taken.year())),
+                Some(Derive::Month) => Some(format!("{:02}", taken.month())),
+                Some(Derive::Camera) => picture.camera.as_deref().and_then(|camera| {
+                    let camera = camera.to_lowercase();
+                    kind.cameras.iter().find(|(_, names)| names.iter().any(|name| camera.contains(&name.to_lowercase()))).map(|(tag, _)| tag.clone())
+                }),
+                None => None,
+            };
+            // Levels are filled in order: one it cannot read ends it, so no picture is left with a skipped level.
+            match value.filter(|value| kind.tags.contains(value)) {
+                Some(value) => {
+                    tags.insert(value);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{AlbumInfo, Finding};
+    use chrono::{NaiveDate, TimeZone, Utc};
+    use immich_mount_core::model::Asset;
+
+    const DECLARATION: &str = r#"
+[kinds.device]
+tags = ["phone", "laptop"]
+derive = "camera"
+cameras = { phone = ["Pixel"] }
+
+[kinds.year]
+tags = ["2025", "2026"]
+derive = "year"
+
+[kinds.month]
+tags = ["01", "02", "03"]
+derive = "month"
+
+[[folders]]
+name = "screenshots"
+levels = ["device", "year", "month"]
+complete = true
+
+[[folders]]
+name = "photos"
+levels = ["year"]
+
+[[rules]]
+tags = ["screenshots"]
+name = "screenshot"
+
+[[rules]]
+tags = ["photos"]
+camera = true
+"#;
+
+    fn picture(id: &str, name: &str, camera: Option<&str>, tags: &[&str]) -> (String, Picture) {
+        let local = NaiveDate::from_ymd_opt(2026, 3, 9).unwrap().and_hms_opt(10, 0, 0).unwrap();
+        let asset = Asset {
+            id: id.into(),
+            original_file_name: name.into(),
+            local_capture_time: local,
+            captured_at: Utc.from_utc_datetime(&local),
+            uploaded_at: Utc.from_utc_datetime(&local),
+            size: Some(1),
+            city: None,
+            country: None,
+        };
+        (id.into(), Picture { asset, camera: camera.map(str::to_owned), tags: tags.iter().map(|tag| tag.to_string()).collect() })
+    }
+
+    fn tags_given(plan: &Plan, id: &str) -> Vec<String> {
+        plan.tag.iter().filter(|(_, ids)| ids.contains(id)).map(|(tag, _)| tag.clone()).collect()
+    }
+
+    #[test]
+    fn rules_tag_the_untagged_and_complete_folders_are_filled_from_the_picture() {
+        let declaration = Declaration::parse(DECLARATION).unwrap();
+        let library = Library {
+            pictures: [
+                picture("shot", "Screenshot_20260309.png", Some("Google Pixel 8"), &[]),
+                picture("camera", "IMG_1.JPG", Some("Canon EOS"), &[]),
+                picture("half", "x.png", None, &["screenshots", "laptop"]),
+                picture("plain", "notes.png", None, &[]),
+            ]
+            .into_iter()
+            .collect(),
+            ..Library::default()
+        };
+        let plan = plan(&declaration, &library);
+        assert_eq!(tags_given(&plan, "shot"), ["03", "2026", "phone", "screenshots"]);
+        assert_eq!(tags_given(&plan, "camera"), ["photos"], "photos is not complete: no year added");
+        assert_eq!(tags_given(&plan, "half"), ["03", "2026"], "the device stays as it is");
+        assert!(tags_given(&plan, "plain").is_empty(), "no rule matches: the hunt lists it");
+        assert!(plan.untag.is_empty() && plan.trash.is_empty(), "the keeper only adds tags");
+        let after = build(&declaration, &plan.applied(&library));
+        assert_eq!(after.paths_of("shot").len(), 1);
+        assert!(after.findings.iter().all(|finding| !matches!(finding, Finding::Incomplete { .. })));
+    }
+
+    #[test]
+    fn a_stray_picture_in_a_placed_album_gets_the_album_place_and_a_device_it_cannot_read_is_listed() {
+        let declaration = Declaration::parse(DECLARATION).unwrap();
+        let album = AlbumInfo { id: "trip".into(), name: "Trip".into(), created_at: Utc::now(), foreign_owner: None, asset_ids: vec!["placed".into(), "stray".into()] };
+        let library = Library {
+            pictures: [picture("placed", "a.jpg", None, &["photos", "2026"]), picture("stray", "b.jpg", None, &[]), picture("noname", "c.png", None, &["screenshots"])]
+                .into_iter()
+                .collect(),
+            albums: vec![album],
+            ..Library::default()
+        };
+        let plan = plan(&declaration, &library);
+        assert_eq!(tags_given(&plan, "stray"), ["2026", "photos"]);
+        let after = build(&declaration, &plan.applied(&library));
+        assert!(after.findings.contains(&Finding::Incomplete {
+            asset_id: "noname".into(),
+            file_name: "c.png".into(),
+            folder: "screenshots".into(),
+            missing: "device".into()
+        }));
+    }
+
+    #[tokio::test]
+    async fn the_helper_answers_each_request_at_once_and_ends_when_idle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Nothing answers on port 9: the passes fail at once, which the helper logs and survives.
+        let client = immich_api::Client::new("http://127.0.0.1:9", None, "cimx-tests").unwrap();
+        let helper = tokio::spawn(serve(listener, client, Declaration::parse(DECLARATION).unwrap(), std::time::Duration::from_millis(300)));
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(b"POST / HTTP/1.1\r\nHost: keeper\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+        tokio::time::timeout(std::time::Duration::from_secs(60), helper).await.expect("it ends once idle").unwrap();
+    }
+}
+
+/// What a pass of the keeper did and left.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Pass {
+    /// Pictures that got tags.
+    pub pictures_tagged: usize,
+    /// Tags put on, counted per picture.
+    pub tags_added: usize,
+    /// The hunt's counts by fault after the pass.
+    pub left: std::collections::BTreeMap<String, usize>,
+}
+
+/// One pass: read the whole library, add the tags of the plan, count what is left.
+pub async fn pass(client: &immich_api::Client, declaration: &Declaration) -> Result<Pass, immich_api::ApiError> {
+    let library = crate::gallery::read_library(client, true).await?;
+    let plan = plan(declaration, &library);
+    crate::gallery::add_tags(client, &plan).await?;
+    let after = build(declaration, &plan.applied(&library));
+    let pictures: BTreeSet<&String> = plan.tag.values().flatten().collect();
+    Ok(Pass {
+        pictures_tagged: pictures.len(),
+        tags_added: plan.tag.values().map(BTreeSet::len).sum(),
+        left: crate::status::hunt_counts(&after.findings),
+    })
+}
+
+/// The keeper as a socket-started helper: every HTTP request on `listener` (the Gallery's workflow webhook, or anyone
+/// on the network the socket is bound to) asks for a pass and is answered `202` at once; requests during a pass make one
+/// more pass after it. It ends after `idle` without a request and without a pass, so it holds nothing while unused.
+pub async fn serve(listener: tokio::net::TcpListener, client: immich_api::Client, declaration: Declaration, idle: std::time::Duration) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let wanted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut running: Option<tokio::task::JoinHandle<()>> = None;
+    loop {
+        if running.as_ref().is_none_or(|task| task.is_finished()) && wanted.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let (client, declaration) = (client.clone(), declaration.clone());
+            running = Some(tokio::spawn(async move {
+                match pass(&client, &declaration).await {
+                    Ok(done) => log::info!("keeper pass: {}", serde_json::to_string(&done).unwrap_or_default()),
+                    Err(error) => log::warn!("keeper pass failed: {error}"),
+                }
+            }));
+        }
+        let busy = running.as_ref().is_some_and(|task| !task.is_finished());
+        // While a pass runs, look again soon, so a request that came during it gets its pass.
+        let wait = if busy { std::time::Duration::from_secs(1) } else { idle };
+        match tokio::time::timeout(wait, listener.accept()).await {
+            Ok(Ok((mut stream, _))) => {
+                wanted.store(true, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 65536];
+                    let mut read = 0;
+                    // The request is read up to its headers' end and answered; its body (the event) is not needed.
+                    while read < buffer.len() {
+                        match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buffer[read..])).await {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(count)) => read += count,
+                        }
+                        if buffer[..read].windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+            Ok(Err(error)) => log::warn!("keeper: accept failed: {error}"),
+            Err(_) if busy || wanted.load(std::sync::atomic::Ordering::SeqCst) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// The listening socket systemd passed (`LISTEN_FDS`, for this process), if any.
+pub fn socket_from_systemd() -> Option<std::net::TcpListener> {
+    let for_us = std::env::var("LISTEN_PID").ok()?.parse::<u32>().ok()? == std::process::id();
+    let count: u32 = std::env::var("LISTEN_FDS").ok()?.parse().ok()?;
+    if !for_us || count < 1 {
+        return None;
+    }
+    use std::os::fd::FromRawFd;
+    // SAFETY: systemd hands the first passed socket over as descriptor 3, open and owned by this process alone.
+    Some(unsafe { std::net::TcpListener::from_raw_fd(3) })
+}

@@ -30,6 +30,8 @@ use crate::declaration::{Declaration, GapMode, TopFolder};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picture {
     pub asset: Asset,
+    /// The camera that made it (make and model), when its metadata says.
+    pub camera: Option<String>,
     pub tags: BTreeSet<String>,
 }
 
@@ -69,6 +71,8 @@ pub enum Finding {
     Untagged { asset_id: String, file_name: String },
     /// A level is skipped: the picture is not placed in this top folder.
     Gap { asset_id: String, file_name: String, folder: String, missing: String },
+    /// In a top folder declared `complete`, a level it has no value of (and the keeper could not read from it).
+    Incomplete { asset_id: String, file_name: String, folder: String, missing: String },
     /// A tag the declaration does not name.
     UndeclaredTag { asset_id: String, file_name: String, tag: String },
     /// A level's tag that no top folder of the picture has a level for, so no folder shows it.
@@ -173,6 +177,22 @@ pub fn build(declaration: &Declaration, library: &Library) -> Layout {
                     folder: folder.name.clone(),
                     missing: missing.to_owned(),
                 }),
+                Ok(paths) if folder.complete && paths.iter().any(|path| path.len() < folder.levels.len()) => {
+                    let depth = paths.iter().map(Vec::len).min().unwrap_or(0);
+                    layout.findings.push(Finding::Incomplete {
+                        asset_id: asset_id.clone(),
+                        file_name: picture.asset.original_file_name.clone(),
+                        folder: folder.name.clone(),
+                        missing: folder.levels[depth].clone(),
+                    });
+                    if !in_albums.contains(asset_id.as_str()) {
+                        for path in paths {
+                            let mut full = base.clone();
+                            full.extend(path);
+                            layout.listings.get_mut(&full).expect("a placement is a declared folder").assets.push(asset_id.clone());
+                        }
+                    }
+                }
                 Ok(_) if in_albums.contains(asset_id.as_str()) => {}
                 Ok(paths) => {
                     for path in paths {
@@ -498,7 +518,7 @@ mod tests {
             city: None,
             country: None,
         };
-        (id.to_owned(), Picture { asset, tags: tags.iter().map(|tag| tag.to_string()).collect() })
+        (id.to_owned(), Picture { asset, camera: None, tags: tags.iter().map(|tag| tag.to_string()).collect() })
     }
 
     fn album(id: &str, name: &str, members: &[&str]) -> AlbumInfo {

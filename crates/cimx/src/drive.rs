@@ -296,8 +296,9 @@ impl Inner {
             }
             Target::Pending(name) => Some(self.join_pending(&path[..path.len() - 1], name, asset_id).await?),
         };
-        let asset = to_asset(self.client.asset(asset_id).await?);
-        self.show(asset, &place.tags, album);
+        let found = self.client.asset(asset_id).await?;
+        let camera = crate::gallery::camera_of(&found);
+        self.show(to_asset(found), camera, &place.tags, album);
         Ok(())
     }
 
@@ -338,12 +339,12 @@ impl Inner {
     }
 
     /// Show a picture just placed, without reading the library again.
-    fn show(&self, asset: Asset, tags: &[String], album: Option<(String, Option<AlbumInfo>)>) {
+    fn show(&self, asset: Asset, camera: Option<String>, tags: &[String], album: Option<(String, Option<AlbumInfo>)>) {
         let mut built = self.built.lock().expect("layout lock");
         let Some((at, current)) = built.as_ref() else { return };
         let mut library = current.library.clone();
         let id = asset.id.clone();
-        let picture = library.pictures.entry(id.clone()).or_insert_with(|| Picture { asset, tags: BTreeSet::new() });
+        let picture = library.pictures.entry(id.clone()).or_insert_with(|| Picture { asset, camera, tags: BTreeSet::new() });
         picture.tags.extend(tags.iter().cloned());
         if let Some((album_id, made)) = album {
             if let Some(made) = made {
@@ -713,7 +714,7 @@ mod tests {
             city: None,
             country: None,
         };
-        let picture = Picture { asset, tags: ["photos".to_string()].into_iter().collect() };
+        let picture = Picture { asset, camera: None, tags: ["photos".to_string()].into_iter().collect() };
         let album = AlbumInfo { id: "al".into(), name: name.into(), created_at: Utc::now(), foreign_owner: None, asset_ids: vec!["p1".into()] };
         Library { pictures: [("p1".to_string(), picture)].into_iter().collect(), albums: vec![album], tags: Vec::new() }
     }

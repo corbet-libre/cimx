@@ -31,6 +31,35 @@ pub struct Declaration {
     pub kinds: BTreeMap<String, Kind>,
     /// The folders at the root, in order.
     pub folders: Vec<TopFolder>,
+    /// Rules that give a picture without any top folder's tag its first tags; the first that matches applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
+}
+
+/// A rule for pictures without any top folder's tag: every condition given must hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    /// The tags it gives; at least one is a top folder's.
+    pub tags: Vec<String>,
+    /// The picture's metadata names a camera (`true`), or names none (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<bool>,
+    /// The original file name contains this, case ignored (`screenshot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Where a kind's value can be read from the picture itself, to complete a top folder declared `complete`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Derive {
+    /// The year it was taken, four digits (`2026`).
+    Year,
+    /// The month it was taken, two digits (`01` to `12`).
+    Month,
+    /// The camera named in its metadata, matched against the kind's `cameras`.
+    Camera,
 }
 
 /// A kind of tag: the values one level of a layout can take.
@@ -38,6 +67,12 @@ pub struct Declaration {
 #[serde(deny_unknown_fields)]
 pub struct Kind {
     pub tags: Vec<String>,
+    /// Where the value can be read from the picture itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derive: Option<Derive>,
+    /// With `derive = "camera"`: per tag, the camera names (make and model, case ignored, contained) that mean it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cameras: BTreeMap<String, Vec<String>>,
 }
 
 /// A folder at the root.
@@ -61,6 +96,10 @@ pub struct TopFolder {
     /// What a picture whose tags skip a level gets.
     #[serde(default)]
     pub gaps: GapMode,
+    /// Every picture here carries a value of every level: the keeper fills the missing ones it can read from the
+    /// picture itself (`derive` of the kind), and the hunt lists the rest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub complete: bool,
 }
 
 impl TopFolder {
@@ -129,6 +168,10 @@ pub enum DeclarationError {
     UnknownKind { folder: String, kind: String },
     #[error("the folder `{folder}` uses the kind `{kind}` on two levels")]
     KindTwice { folder: String, kind: String },
+    #[error("the kind `{kind}`: {problem}")]
+    BadDerive { kind: String, problem: String },
+    #[error("rule {index}: {problem}")]
+    BadRule { index: usize, problem: String },
     #[error("the tag `{tag}` is declared twice: {first} and {second}; one tag must mean one thing")]
     Ambiguous { tag: String, first: String, second: String },
 }
@@ -173,6 +216,15 @@ impl Declaration {
                 claim(tag, format!("a tag of the kind `{kind_name}`"))?;
             }
         }
+        for (kind_name, kind) in &self.kinds {
+            let bad = |problem: &str| DeclarationError::BadDerive { kind: kind_name.clone(), problem: problem.to_owned() };
+            if !kind.cameras.is_empty() && kind.derive != Some(Derive::Camera) {
+                return Err(bad("`cameras` needs `derive = \"camera\"`"));
+            }
+            if let Some(tag) = kind.cameras.keys().find(|tag| !kind.tags.contains(tag)) {
+                return Err(bad(&format!("`cameras` names `{tag}`, which is not one of its tags")));
+            }
+        }
         let mut folder_names: Vec<String> = Vec::new();
         for folder in &self.folders {
             check_name(&folder.name)?;
@@ -188,6 +240,20 @@ impl Declaration {
                 if folder.levels[..index].contains(kind) {
                     return Err(DeclarationError::KindTwice { folder: folder.name.clone(), kind: kind.clone() });
                 }
+            }
+        }
+        let declared = self.tags();
+        let top: Vec<&str> = self.folders.iter().map(TopFolder::tag).collect();
+        for (index, rule) in self.rules.iter().enumerate() {
+            let bad = |problem: String| DeclarationError::BadRule { index: index + 1, problem };
+            if let Some(tag) = rule.tags.iter().find(|tag| !declared.contains(tag)) {
+                return Err(bad(format!("`{tag}` is not a declared tag")));
+            }
+            if !rule.tags.iter().any(|tag| top.contains(&tag.as_str())) {
+                return Err(bad("it gives no top folder's tag".to_owned()));
+            }
+            if rule.camera.is_none() && rule.name.as_deref().is_none_or(str::is_empty) {
+                return Err(bad("it has no condition (`camera` or `name`)".to_owned()));
             }
         }
         Ok(())
@@ -296,6 +362,18 @@ mod tests {
         assert_eq!(renamed.kinds["device"].tags, ["notebook", "desktop"]);
         assert_eq!((renamed.folders[1].name.as_str(), renamed.folders[1].tag()), ("photos", "pictures"));
         assert!(renamed.validate().is_ok());
+    }
+
+    #[test]
+    fn derivations_cameras_and_rules_are_checked() {
+        let base = "[kinds.device]\ntags = [\"phone\"]\nderive = \"camera\"\ncameras = { phone = [\"Pixel\"] }\n[[folders]]\nname = \"shots\"\nlevels = [\"device\"]\ncomplete = true\n";
+        let good = Declaration::parse(&format!("{base}[[rules]]\ntags = [\"shots\"]\nname = \"screenshot\"\n")).unwrap();
+        assert!(good.folders[0].complete);
+        assert_eq!(Declaration::parse(&good.to_toml()).unwrap(), good);
+        assert!(matches!(refused(&base.replace("phone = [", "tablet = [")), DeclarationError::BadDerive { .. }));
+        assert!(matches!(refused(&base.replace("derive = \"camera\"\n", "")), DeclarationError::BadDerive { .. }));
+        assert!(matches!(refused(&format!("{base}[[rules]]\ntags = [\"phone\"]\nname = \"x\"\n")), DeclarationError::BadRule { .. }));
+        assert!(matches!(refused(&format!("{base}[[rules]]\ntags = [\"shots\"]\n")), DeclarationError::BadRule { .. }));
     }
 
     #[test]

@@ -35,9 +35,23 @@ pub(crate) fn to_asset(asset: immich_api::Asset) -> Asset {
     }
 }
 
-async fn search(client: &Client, query: AssetQuery) -> Result<Vec<Asset>, ApiError> {
-    Ok(client.search_all_assets(&query, PAGE_SIZE).await?.into_iter().filter(is_shown).map(to_asset).collect())
+/// The camera that made a picture, as its metadata names it (`Apple iPhone 15`), if it does.
+pub(crate) fn camera_of(asset: &immich_api::Asset) -> Option<String> {
+    let parts: Vec<&str> = [asset.make.as_deref(), asset.model.as_deref()].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
+
+/// A picture as a search finds it, with its camera.
+type Found = (Asset, Option<String>);
+
+async fn search(client: &Client, query: AssetQuery) -> Result<Vec<Found>, ApiError> {
+    Ok(client.search_all_assets(&query, PAGE_SIZE).await?.into_iter().filter(is_shown).map(|asset| (to_asset_ref(&asset), camera_of(&asset))).collect())
+}
+
+fn to_asset_ref(asset: &immich_api::Asset) -> Asset {
+    to_asset(asset.clone())
+}
+
 
 /// The library as the layout needs it: every picture carrying a tag of the user's, with those tags, and every album
 /// with its pictures. With `everything`, also the pictures without any tag, which only the hunt needs.
@@ -45,7 +59,7 @@ pub async fn read_library(client: &Client, everything: bool) -> Result<Library, 
     let me = client.me().await.ok().map(|me| me.id);
     let tags = client.tags().await?;
     let tag_list: Vec<(String, String)> = tags.iter().map(|tag| (tag.id.clone(), tag.value.clone())).collect();
-    let tagged: Vec<(String, Vec<Asset>)> = futures_util::stream::iter(tags)
+    let tagged: Vec<(String, Vec<Found>)> = futures_util::stream::iter(tags)
         .map(|tag| async move {
             let query = AssetQuery { tag_ids: Some(vec![tag.id]), ..AssetQuery::default() };
             Ok::<_, ApiError>((tag.value, search(client, query).await?))
@@ -54,7 +68,7 @@ pub async fn read_library(client: &Client, everything: bool) -> Result<Library, 
         .try_collect()
         .await?;
     let albums = client.albums().await?;
-    let in_albums: Vec<(immich_api::Album, Vec<Asset>)> = futures_util::stream::iter(albums)
+    let in_albums: Vec<(immich_api::Album, Vec<Found>)> = futures_util::stream::iter(albums)
         .map(|album| async move {
             let query = AssetQuery { album_ids: Some(vec![album.id.clone()]), ..AssetQuery::default() };
             let assets = search(client, query).await?;
@@ -71,13 +85,13 @@ pub async fn read_library(client: &Client, everything: bool) -> Result<Library, 
     }
     for (value, assets) in tagged {
         for asset in assets {
-            let id = asset.id.clone();
+            let id = asset.0.id.clone();
             library_entry(&mut library, asset);
             library.pictures.get_mut(&id).expect("just added").tags.insert(value.clone());
         }
     }
     for (album, assets) in in_albums {
-        let asset_ids = assets.iter().map(|asset| asset.id.clone()).collect();
+        let asset_ids = assets.iter().map(|(asset, _)| asset.id.clone()).collect();
         for asset in assets {
             library_entry(&mut library, asset);
         }
@@ -91,8 +105,8 @@ pub async fn read_library(client: &Client, everything: bool) -> Result<Library, 
     Ok(library)
 }
 
-fn library_entry(library: &mut Library, asset: Asset) {
-    library.pictures.entry(asset.id.clone()).or_insert_with(|| Picture { asset, tags: BTreeSet::new() });
+fn library_entry(library: &mut Library, (asset, camera): Found) {
+    library.pictures.entry(asset.id.clone()).or_insert_with(|| Picture { asset, camera, tags: BTreeSet::new() });
 }
 
 /// The declared tags Immich does not have yet, in the declaration's order.
@@ -107,4 +121,67 @@ pub async fn create_tags(client: &Client, tags: &[String]) -> Result<usize, ApiE
         return Ok(0);
     }
     Ok(client.upsert_tags(tags).await?.len())
+}
+
+/// Put the plan's tags on (the declared tags Immich lacks are made first). Only adds: the plan's other parts are not
+/// carried out here.
+pub async fn add_tags(client: &Client, plan: &crate::layout::Plan) -> Result<(), ApiError> {
+    if plan.tag.is_empty() {
+        return Ok(());
+    }
+    let mut ids: std::collections::HashMap<String, String> = client.tags().await?.into_iter().map(|tag| (tag.value, tag.id)).collect();
+    let missing: Vec<String> = plan.tag.keys().filter(|tag| !ids.contains_key(*tag)).cloned().collect();
+    if !missing.is_empty() {
+        ids.extend(client.upsert_tags(&missing).await?.into_iter().map(|tag| (tag.value, tag.id)));
+    }
+    for (tag, assets) in &plan.tag {
+        let id = ids.get(tag).ok_or_else(|| ApiError::Protocol(format!("Immich made no tag {tag}")))?;
+        client.tag_assets_with(std::slice::from_ref(id), &assets.iter().cloned().collect::<Vec<_>>()).await?;
+    }
+    Ok(())
+}
+
+/// The triggers whose workflows wake the keeper: a picture arrived, and its metadata was read (its date and camera).
+pub const KEEPER_TRIGGERS: [&str; 2] = ["AssetCreate", "AssetMetadataExtraction"];
+
+/// The Gallery's own workflows that wake the keeper at `url` (a webhook step), one per trigger, named
+/// `cimx keeper (<trigger>)`: made or brought to that URL with `apply`, else only reported. Returns what was (or would
+/// be) done, one line each.
+pub async fn keeper_workflows(client: &Client, url: &str, apply: bool) -> anyhow::Result<Vec<String>> {
+    let http = reqwest::Client::new();
+    let base = client.api_url().as_str().trim_end_matches('/').to_owned();
+    let authorise = |request: reqwest::RequestBuilder| match client.credential() {
+        Some(immich_api::Credential::ApiKey(key)) => request.header("x-api-key", key),
+        Some(immich_api::Credential::Session(token)) => request.bearer_auth(token),
+        None => request,
+    };
+    let existing: Vec<serde_json::Value> = authorise(http.get(format!("{base}/workflows"))).send().await?.error_for_status()?.json().await?;
+    let mut done = Vec::new();
+    for trigger in KEEPER_TRIGGERS {
+        let name = format!("cimx keeper ({trigger})");
+        let body = serde_json::json!({
+            "trigger": trigger,
+            "name": name,
+            "description": "Wakes the cimx keeper, which tags pictures so the folder tree can place them",
+            "enabled": true,
+            "steps": [{ "method": "immich-plugin-core#webhook", "config": { "url": url, "method": "POST" } }],
+        });
+        let found = existing.iter().find(|workflow| workflow["name"] == name.as_str());
+        let current = found.and_then(|workflow| workflow["steps"].get(0)).map(|step| step["config"]["url"] == url && step["method"] == "immich-plugin-core#webhook");
+        let (verb, request) = match (found, current) {
+            (Some(_), Some(true)) => {
+                done.push(format!("{name}: as declared"));
+                continue;
+            }
+            (Some(workflow), _) => ("update", http.put(format!("{base}/workflows/{}", workflow["id"].as_str().unwrap_or_default()))),
+            (None, _) => ("create", http.post(format!("{base}/workflows"))),
+        };
+        if apply {
+            authorise(request.json(&body)).send().await?.error_for_status()?;
+            done.push(format!("{name}: {verb}d"));
+        } else {
+            done.push(format!("{name}: would {verb}"));
+        }
+    }
+    Ok(done)
 }

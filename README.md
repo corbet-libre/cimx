@@ -85,12 +85,55 @@ How tags become the tree:
 - A declaration that gives one tag two meanings (two kinds, or a folder's tag and a level's value; names compared
   without case) is refused. So with `skip`, values of different kinds never meet by name in one folder.
 
+### The keeper: tags for what the tree cannot place yet
+
+`cimx keep` reads the whole library and adds tags (never removes one, never deletes):
+
+- a picture without any top folder's tag that is in a placed album gets that album's place tags (a picture added to an
+  album in the app);
+- otherwise the first matching `[[rules]]` entry gives it its first tags;
+- in a top folder declared `complete = true`, a missing level's value is read from the picture itself where its kind
+  says how (`derive = "year"`, `"month"`, or `"camera"` with a `cameras` table), level by level in order; a level it
+  cannot read ends it, and `cimx hunt` lists the picture as `incomplete`.
+
+```toml
+[kinds.device]
+tags = ["phone", "laptop"]
+derive = "camera"
+cameras = { phone = ["Pixel 8"] }   # make and model, contained, case ignored
+
+[kinds.year]
+tags = ["2025", "2026"]
+derive = "year"
+
+[[folders]]
+name = "screenshots"
+levels = ["device", "year"]
+complete = true
+
+[[rules]]
+tags = ["screenshots"]
+name = "screenshot"                 # the original file name contains it
+
+[[rules]]
+tags = ["photos"]
+camera = true                       # its metadata names a camera
+```
+
+`cimx keep` runs one pass and prints what it did and what is left. `cimx keep --serve` is the helper next to the
+Gallery: started by systemd on its socket (or `--listen ADDR`), it answers every HTTP request with `202` at once and
+runs a pass (requests during a pass make one more after it), and ends after `--idle` seconds (60) without one.
+`cimx apply --keeper URL [--apply]` declares the Gallery's own workflows that wake it: one webhook step on
+`AssetCreate` and one on `AssetMetadataExtraction` (when the picture's date and camera are known), named
+`cimx keeper (<trigger>)`.
+
 ### Commands
 
 ```sh
 cimx check layout.toml                  # validate; print the skeleton it defines (no server needed)
 cimx apply -d layout.toml               # the declared tags Immich lacks (dry run)
 cimx apply -d layout.toml --apply       # create them; running it again creates nothing
+cimx keep -d layout.toml                # one pass of the keeper (adds tags only)
 cimx hunt -d layout.toml                # pictures and albums the tree cannot place, and albums other users own
 cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands for
 cimx where -d layout.toml <asset id>    # every path a picture shows at
