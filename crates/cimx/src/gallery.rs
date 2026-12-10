@@ -44,6 +44,7 @@ async fn search(client: &Client, query: AssetQuery) -> Result<Vec<Asset>, ApiErr
 pub async fn read_library(client: &Client, everything: bool) -> Result<Library, ApiError> {
     let me = client.me().await.ok().map(|me| me.id);
     let tags = client.tags().await?;
+    let tag_list: Vec<(String, String)> = tags.iter().map(|tag| (tag.id.clone(), tag.value.clone())).collect();
     let tagged: Vec<(String, Vec<Asset>)> = futures_util::stream::iter(tags)
         .map(|tag| async move {
             let query = AssetQuery { tag_ids: Some(vec![tag.id]), ..AssetQuery::default() };
@@ -64,7 +65,7 @@ pub async fn read_library(client: &Client, everything: bool) -> Result<Library, 
         .await?;
     let all = if everything { search(client, AssetQuery::default()).await? } else { Vec::new() };
 
-    let mut library = Library::default();
+    let mut library = Library { tags: tag_list, ..Library::default() };
     for asset in all {
         library_entry(&mut library, asset);
     }

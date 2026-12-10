@@ -50,6 +50,8 @@ pub struct Library {
     /// By Asset id.
     pub pictures: BTreeMap<String, Picture>,
     pub albums: Vec<AlbumInfo>,
+    /// The user's tags as Immich has them, by id and value.
+    pub tags: Vec<(String, String)>,
 }
 
 /// One folder of the tree: subfolders, and the ids of the pictures in it.
@@ -261,6 +263,126 @@ fn placements<'a>(declaration: &Declaration, folder: &'a TopFolder, picture: &Pi
     Ok(paths)
 }
 
+/// Tag changes to make: tags to put on and to take off pictures, by tag value, and pictures to move to the trash with
+/// the tags they have.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Plan {
+    pub tag: BTreeMap<String, BTreeSet<String>>,
+    pub untag: BTreeMap<String, BTreeSet<String>>,
+    pub trash: BTreeSet<String>,
+}
+
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.tag.is_empty() && self.untag.is_empty() && self.trash.is_empty()
+    }
+
+    /// The library as it is once the plan is carried out.
+    pub fn applied(&self, library: &Library) -> Library {
+        let mut library = library.clone();
+        for (tag, ids) in &self.tag {
+            for id in ids {
+                if let Some(picture) = library.pictures.get_mut(id) {
+                    picture.tags.insert(tag.clone());
+                }
+            }
+        }
+        for (tag, ids) in &self.untag {
+            for id in ids {
+                if let Some(picture) = library.pictures.get_mut(id) {
+                    picture.tags.remove(tag);
+                }
+            }
+        }
+        library.pictures.retain(|id, _| !self.trash.contains(id));
+        for album in &mut library.albums {
+            album.asset_ids.retain(|id| !self.trash.contains(id));
+        }
+        library
+    }
+}
+
+/// The pictures shown in the folder at `path` or anywhere below it.
+pub fn pictures_under(layout: &Layout, path: &[String]) -> BTreeSet<String> {
+    layout.listings.iter().filter(|(key, _)| key.starts_with(path)).flat_map(|(_, listing)| listing.assets.iter().cloned()).collect()
+}
+
+/// Whether `asset_id` shows anywhere once `plan` is carried out, apart from the folders `path` lies in.
+fn shows_elsewhere(declaration: &Declaration, library: &Library, plan: &Plan, asset_id: &str, path: &[String]) -> bool {
+    let layout = build(declaration, &plan.applied(library));
+    layout.paths_of(asset_id).iter().any(|shown| !path.starts_with(shown))
+}
+
+/// Taking away the tag folder at `path`: its tag comes off every picture in it or below it, and, where the top folder
+/// is `strict`, so do their tags of its deeper levels that no other top folder of theirs has a level for (no picture
+/// is left with a skipped level). A picture that then shows nowhere but in the folders above goes to the trash instead,
+/// its tags unchanged, so restoring it puts it back. `None` when `path` is not a tag folder.
+pub fn folder_removal(declaration: &Declaration, library: &Library, path: &[String]) -> Option<Plan> {
+    let value = path.last()?.strip_prefix("t:")?;
+    let place = place_of(declaration, path)?;
+    let folder = place.folder;
+    let level = folder.levels.iter().position(|kind| declaration.kind_of(value) == Some(kind.as_str()))?;
+    let layout = build(declaration, library);
+    let mut untag = Plan::default();
+    for id in pictures_under(&layout, path) {
+        let picture = &library.pictures[&id];
+        untag.untag.entry(value.to_owned()).or_default().insert(id.clone());
+        if folder.gaps == GapMode::Strict {
+            let others: Vec<&TopFolder> =
+                declaration.folders.iter().filter(|other| other.name != folder.name && picture.tags.contains(other.tag())).collect();
+            for tag in &picture.tags {
+                let deeper = declaration.kind_of(tag).is_some_and(|kind| folder.levels[level + 1..].iter().any(|level| level == kind));
+                let kept_elsewhere = declaration.kind_of(tag).is_some_and(|kind| others.iter().any(|other| other.levels.iter().any(|level| level == kind)));
+                if deeper && !kept_elsewhere {
+                    untag.untag.entry(tag.clone()).or_default().insert(id.clone());
+                }
+            }
+        }
+    }
+    // One layout with every change: a picture that shows nowhere but above the folder goes to the trash instead.
+    let after = build(declaration, &untag.applied(library));
+    let trash: BTreeSet<String> = pictures_under(&layout, path)
+        .into_iter()
+        .filter(|id| !after.paths_of(id).iter().any(|shown| !path.starts_with(shown)))
+        .collect();
+    let mut plan = untag;
+    for ids in plan.untag.values_mut() {
+        ids.retain(|id| !trash.contains(id));
+    }
+    plan.untag.retain(|_, ids| !ids.is_empty());
+    plan.trash = trash;
+    Some(plan)
+}
+
+/// Moving the pictures in the folder at `from` (and below it) to the folder at `to`: the tags of `from`'s path that
+/// `to`'s lacks come off, those of `to`'s path that `from`'s lacks go on. `None` when either is not a folder of the tree.
+pub fn tag_swap(declaration: &Declaration, library: &Library, from: &[String], to: &[String], pictures: &BTreeSet<String>) -> Option<Plan> {
+    let (source, target) = (place_of(declaration, from)?, place_of(declaration, to)?);
+    let mut plan = Plan::default();
+    for id in pictures.iter().filter(|id| library.pictures.contains_key(*id)) {
+        for tag in source.tags.iter().filter(|tag| !target.tags.contains(tag)) {
+            plan.untag.entry(tag.clone()).or_default().insert(id.clone());
+        }
+        for tag in target.tags.iter().filter(|tag| !source.tags.contains(tag)) {
+            plan.tag.entry(tag.clone()).or_default().insert(id.clone());
+        }
+    }
+    Some(plan)
+}
+
+/// Deleting the picture `asset_id` from the folder at `path` where the top folder deletes by tag: its top folder's tag
+/// comes off, or, if it would then show nowhere, it goes to the trash with its tags.
+pub fn tag_removal(declaration: &Declaration, library: &Library, path: &[String], asset_id: &str) -> Option<Plan> {
+    let place = place_of(declaration, path)?;
+    let mut plan = Plan::default();
+    plan.untag.entry(place.folder.tag().to_owned()).or_default().insert(asset_id.to_owned());
+    if shows_elsewhere(declaration, library, &plan, asset_id, &[]) {
+        Some(plan)
+    } else {
+        Some(Plan { trash: [asset_id.to_owned()].into_iter().collect(), ..Plan::default() })
+    }
+}
+
 /// What a folder of the tree receives a file into.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -390,7 +512,7 @@ mod tests {
     }
 
     fn library(pictures: Vec<(String, Picture)>, albums: Vec<AlbumInfo>) -> Library {
-        Library { pictures: pictures.into_iter().collect(), albums }
+        Library { pictures: pictures.into_iter().collect(), albums, tags: Vec::new() }
     }
 
     fn path(parts: &[&str]) -> Vec<String> {
@@ -475,6 +597,129 @@ mod tests {
         let place = place_of(&declaration, &path(&["f:photos", "t:2025"])).unwrap();
         assert_eq!(place.tags, ["photos", "2025"], "a file put there gets exactly the tags of its path");
         assert!(place_of(&declaration, &path(&["f:photos", "t:2025", "t:travel"])).is_none(), "levels only go down");
+    }
+
+    fn ids(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn removing_a_strict_tag_folder_untags_what_shows_elsewhere_and_trashes_the_rest_with_its_tags() {
+        let library = library(
+            vec![
+                picture("only", 1, &["screenshots", "laptop", "2025", "01"]),
+                picture("shared", 2, &["screenshots", "laptop", "2025", "01", "photos"]),
+                picture("other", 3, &["screenshots", "desktop", "2025"]),
+            ],
+            vec![],
+        );
+        let plan = folder_removal(&declaration(), &library, &path(&["f:screenshots", "t:laptop"])).unwrap();
+        assert_eq!(plan.trash, ids(&["only"]), "it would show only above the folder");
+        let expected: BTreeMap<String, BTreeSet<String>> =
+            [("laptop".to_string(), ids(&["shared"])), ("01".to_string(), ids(&["shared"]))].into_iter().collect();
+        assert_eq!(plan.untag, expected, "the year stays: photos has a year level");
+        assert!(plan.tag.is_empty());
+        let after = build(&declaration(), &plan.applied(&library));
+        assert_eq!(after.paths_of("shared"), [path(&["f:photos", "t:2025"])]);
+        assert_eq!(after.paths_of("other"), [path(&["f:screenshots", "t:desktop", "t:2025"])], "untouched");
+        assert!(folder_removal(&declaration(), &library, &path(&["f:screenshots"])).is_none(), "top folders stay");
+    }
+
+    #[test]
+    fn removing_a_skip_tag_folder_lets_pictures_fall_to_the_next_level_they_have() {
+        let library = library(vec![picture("dated", 1, &["photos", "travel", "2026"]), picture("bare", 2, &["photos", "travel"])], vec![]);
+        let plan = folder_removal(&declaration(), &library, &path(&["f:photos", "t:travel"])).unwrap();
+        assert_eq!(plan.untag, [("travel".to_string(), ids(&["dated"]))].into_iter().collect::<BTreeMap<_, _>>());
+        assert_eq!(plan.trash, ids(&["bare"]));
+        assert_eq!(build(&declaration(), &plan.applied(&library)).paths_of("dated"), [path(&["f:photos", "t:2026"])]);
+    }
+
+    #[test]
+    fn moving_swaps_the_tags_of_the_two_paths() {
+        let library = library(vec![picture("shot", 1, &["screenshots", "laptop", "2025", "02"])], vec![]);
+        let from = path(&["f:screenshots", "t:laptop", "t:2025"]);
+        let to = path(&["f:screenshots", "t:desktop", "t:2025"]);
+        let plan = tag_swap(&declaration(), &library, &from, &to, &ids(&["shot"])).unwrap();
+        assert_eq!(plan.untag, [("laptop".to_string(), ids(&["shot"]))].into_iter().collect::<BTreeMap<_, _>>());
+        assert_eq!(plan.tag, [("desktop".to_string(), ids(&["shot"]))].into_iter().collect::<BTreeMap<_, _>>());
+        let after = build(&declaration(), &plan.applied(&library));
+        assert_eq!(after.paths_of("shot"), [path(&["f:screenshots", "t:desktop", "t:2025", "t:02"])], "deeper tags stay");
+        let across = tag_swap(&declaration(), &library, &path(&["f:screenshots", "t:laptop"]), &path(&["f:photos", "t:travel"]), &ids(&["shot"])).unwrap();
+        assert_eq!(build(&declaration(), &across.applied(&library)).paths_of("shot"), [path(&["f:photos", "t:travel", "t:2025"])]);
+    }
+
+    #[test]
+    fn deleting_by_tag_takes_the_top_tag_off_or_trashes_what_would_show_nowhere() {
+        let library = library(vec![picture("both", 1, &["screenshots", "photos"]), picture("one", 2, &["screenshots"])], vec![]);
+        let plan = tag_removal(&declaration(), &library, &path(&["f:screenshots"]), "both").unwrap();
+        assert_eq!((plan.untag.get("screenshots").cloned(), plan.trash.len()), (Some(ids(&["both"])), 0));
+        let plan = tag_removal(&declaration(), &library, &path(&["f:screenshots"]), "one").unwrap();
+        assert_eq!((plan.untag.len(), plan.trash.clone()), (0, ids(&["one"])));
+    }
+
+    #[test]
+    fn seven_trees_with_shared_kinds_an_optional_last_level_and_an_empty_layer() {
+        let declaration = Declaration::parse(
+            r#"
+[kinds.theme]
+tags = ["nature"]
+[kinds.year]
+tags = ["2025"]
+[kinds.month]
+tags = ["01"]
+[kinds.device]
+tags = ["laptop"]
+[kinds.field]
+tags = ["painting"]
+[kinds.style]
+tags = ["dark"]
+[kinds.topic]
+tags = ["cats"]
+[kinds.layer]
+tags = []
+[kinds.format]
+tags = ["wide"]
+[kinds.resolution]
+tags = ["4k"]
+[[folders]]
+name = "photos"
+levels = ["theme", "year"]
+gaps = "skip"
+[[folders]]
+name = "screenshots"
+levels = ["device", "year", "month"]
+[[folders]]
+name = "inspirations"
+levels = ["field", "style"]
+[[folders]]
+name = "art"
+levels = ["field", "style", "year"]
+[[folders]]
+name = "renders"
+levels = ["field", "style", "year"]
+[[folders]]
+name = "memes"
+levels = ["year", "topic", "layer"]
+[[folders]]
+name = "wallpapers"
+levels = ["format", "resolution"]
+"#,
+        )
+        .unwrap();
+        let library = library(
+            vec![
+                picture("undated", 1, &["art", "painting", "dark"]),
+                picture("dated", 2, &["art", "renders", "painting", "dark", "2025"]),
+                picture("meme", 3, &["memes", "2025", "cats"]),
+            ],
+            vec![],
+        );
+        let layout = build(&declaration, &library);
+        assert!(layout.findings.is_empty(), "{:?}", layout.findings);
+        assert_eq!(layout.paths_of("undated"), [path(&["f:art", "t:painting", "t:dark"])], "the year is optional at the end");
+        assert_eq!(layout.paths_of("dated"), [path(&["f:art", "t:painting", "t:dark", "t:2025"]), path(&["f:renders", "t:painting", "t:dark", "t:2025"])]);
+        assert_eq!(layout.paths_of("meme"), [path(&["f:memes", "t:2025", "t:cats"])]);
+        assert!(folder_names(&layout, &["f:memes", "t:2025", "t:cats"]).is_empty(), "an empty layer shows no folders yet");
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! local storage and sent when the server is back, and folders are refused.
 //! The files desktops leave beside pictures are taken and thrown away.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
-use immich_api::{Client, NewAlbum};
+use immich_api::{AlbumChanges, Client, NewAlbum, TagChanges};
 use immich_mount_core::immich::{source_error, ImmichSource};
 use immich_mount_core::model::Asset;
 use immich_mount_core::naming::clash_key;
@@ -28,9 +28,11 @@ use immich_mount_core::tree::{ExtensionFolder, ExtensionListing, StoreError, Sto
 use immich_mount_core::uploads::{UploadError, UploadTarget, Uploaded};
 use serde::{Deserialize, Serialize};
 
-use crate::declaration::{Declaration, DuplicateMode};
+use crate::declaration::{Declaration, DeleteMode, DuplicateMode};
 use crate::gallery::{read_library, to_asset};
-use crate::layout::{build, pending_key, place_of, AlbumInfo, Layout, Library, Picture, Place, Target};
+use crate::layout::{
+    build, folder_removal, pending_key, pictures_under, place_of, shown_path, tag_key, tag_removal, tag_swap, AlbumInfo, Layout, Library, Picture, Place, Plan, Target,
+};
 
 /// How long a read library is laid out from before it is read again.
 const FRESHNESS: Duration = Duration::from_secs(10 * 60);
@@ -69,7 +71,13 @@ pub struct Drive {
 }
 
 struct Inner {
-    declaration: Declaration,
+    /// The declaration as written.
+    declared: Declaration,
+    /// The declaration with the tags renamed in Immich since, followed by their ids.
+    effective: Mutex<Arc<Declaration>>,
+    /// The id of each declared tag, as first seen in Immich: a renamed tag is still known by it.
+    known: Mutex<BTreeMap<String, String>>,
+    state: PathBuf,
     client: Client,
     uploader: ImmichSource,
     built: Mutex<Option<(Instant, Arc<Built>)>>,
@@ -96,7 +104,10 @@ impl Drive {
         Ok(Drive {
             inner: Arc::new(Inner {
                 uploader: ImmichSource::new(client.clone()),
-                declaration,
+                effective: Mutex::new(Arc::new(declaration.clone())),
+                known: Mutex::new(std::fs::read(state.join("tag-ids.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()),
+                state: state.to_path_buf(),
+                declared: declaration,
                 client,
                 built: Mutex::new(None),
                 reading: tokio::sync::Mutex::new(()),
@@ -115,7 +126,7 @@ impl Drive {
     /// Lay out `library` as if it had just been read (tests).
     #[cfg(test)]
     fn hold(&self, library: Library) {
-        let layout = build(&self.inner.declaration, &library);
+        let layout = build(&self.inner.declaration(), &library);
         *self.inner.built.lock().expect("layout lock") = Some((Instant::now(), Arc::new(Built { library, layout })));
     }
 
@@ -131,6 +142,37 @@ pub fn is_junk(name: &str) -> bool {
 }
 
 impl Inner {
+    fn declaration(&self) -> Arc<Declaration> {
+        self.effective.lock().expect("declaration lock").clone()
+    }
+
+    /// Follow the declared tags by id: one Immich now calls by another value is that value in the tree; one seen for
+    /// the first time is remembered by its id (kept in `tag-ids.json`).
+    fn follow(&self, tags: &[(String, String)]) {
+        let by_id: HashMap<&str, &str> = tags.iter().map(|(id, value)| (id.as_str(), value.as_str())).collect();
+        let by_value: HashMap<&str, &str> = tags.iter().map(|(id, value)| (value.as_str(), id.as_str())).collect();
+        let mut known = self.known.lock().expect("known tags lock");
+        let before = known.clone();
+        let mut effective = self.declared.clone();
+        for declared in self.declared.tags() {
+            match known.get(&declared).and_then(|id| by_id.get(id.as_str())) {
+                Some(current) if *current != declared => effective = effective.renamed(&declared, current),
+                Some(_) => {}
+                None => {
+                    if let Some(id) = by_value.get(declared.as_str()) {
+                        known.insert(declared.clone(), (*id).to_owned());
+                    }
+                }
+            }
+        }
+        if *known != before {
+            if let Err(error) = write_durably(&self.state.join("tag-ids.json"), &serde_json::to_vec_pretty(&*known).expect("tag ids serialise")) {
+                log::warn!("could not keep the ids of the declared tags: {error}");
+            }
+        }
+        *self.effective.lock().expect("declaration lock") = Arc::new(effective);
+    }
+
     fn fresh(&self) -> Option<Arc<Built>> {
         let built = self.built.lock().expect("layout lock");
         built.as_ref().filter(|(at, _)| at.elapsed() < FRESHNESS).map(|(_, built)| built.clone())
@@ -150,11 +192,12 @@ impl Inner {
             // file can still be saved into them (it waits in the outbox).
             Err(SourceError::Offline(_) | SourceError::Busy) => {
                 let last = self.built.lock().expect("layout lock").as_ref().map(|(_, built)| built.clone());
-                return Ok(last.unwrap_or_else(|| Arc::new(Built { layout: build(&self.declaration, &Library::default()), library: Library::default() })));
+                return Ok(last.unwrap_or_else(|| Arc::new(Built { layout: build(&self.declaration(), &Library::default()), library: Library::default() })));
             }
             Err(error) => return Err(error),
         };
-        let layout = build(&self.declaration, &library);
+        self.follow(&library.tags);
+        let layout = build(&self.declaration(), &library);
         let built = Arc::new(Built { library, layout });
         *self.built.lock().expect("layout lock") = Some((Instant::now(), built.clone()));
         Ok(built)
@@ -162,7 +205,7 @@ impl Inner {
 
     async fn list(&self, path: &[String]) -> Result<ExtensionListing, SourceError> {
         if path.is_empty() {
-            let root = build(&self.declaration, &Library::default());
+            let root = build(&self.declaration(), &Library::default());
             return Ok(ExtensionListing { folders: root.listings[path].folders.clone(), assets: Vec::new() });
         }
         let pending = self.pending.lock().expect("pending lock").clone();
@@ -190,7 +233,8 @@ impl Inner {
         if !self.online.load(Ordering::SeqCst) {
             return Err(StoreError::Source(SourceError::Offline("folders are made only while the server can be reached".into())));
         }
-        let place = place_of(&self.declaration, path).ok_or(StoreError::NotHere)?;
+        let declaration = self.declaration();
+        let place = place_of(&declaration, path).ok_or(StoreError::NotHere)?;
         if place.target != Target::Folder || name.starts_with('.') || name.trim() != name || name.is_empty() {
             return Err(StoreError::NotHere);
         }
@@ -198,7 +242,7 @@ impl Inner {
         let mut taken: Vec<String> = Vec::new();
         match self.fresh() {
             Some(built) => taken.extend(built.layout.listings.get(path).into_iter().flat_map(|listing| listing.folders.iter().map(|folder| folder.name.clone()))),
-            None => taken.extend(build(&self.declaration, &Library::default()).listings.get(path).into_iter().flat_map(|listing| listing.folders.iter().map(|folder| folder.name.clone()))),
+            None => taken.extend(build(&declaration, &Library::default()).listings.get(path).into_iter().flat_map(|listing| listing.folders.iter().map(|folder| folder.name.clone()))),
         }
         let mut pending = self.pending.lock().expect("pending lock");
         taken.extend(pending.iter().filter(|album| album.parent == path).map(|album| album.name.clone()));
@@ -216,7 +260,8 @@ impl Inner {
 
     /// Upload and place a file; with `queue`, a file the server cannot be reached for waits in the outbox.
     async fn store(&self, path: &[String], file: &Path, name: &str, modified: DateTime<Utc>, queue: bool) -> Result<Stored, StoreError> {
-        let place = place_of(&self.declaration, path).ok_or(StoreError::NotHere)?;
+        let declaration = self.declaration();
+        let place = place_of(&declaration, path).ok_or(StoreError::NotHere)?;
         let uploaded = match self.uploader.upload(file, name, modified).await {
             Ok(uploaded) => uploaded,
             Err(UploadError::Source(SourceError::Offline(reason))) => {
@@ -310,8 +355,214 @@ impl Inner {
                 }
             }
         }
-        let layout = build(&self.declaration, &library);
+        let layout = build(&self.declaration(), &library);
         *built = Some((*at, Arc::new(Built { library, layout })));
+    }
+
+    /// Change the laid-out library in place, without reading it again.
+    fn update(&self, change: impl FnOnce(&mut Library)) {
+        let mut built = self.built.lock().expect("layout lock");
+        let Some((at, current)) = built.as_ref() else { return };
+        let mut library = current.library.clone();
+        change(&mut library);
+        let layout = build(&self.declaration(), &library);
+        *built = Some((*at, Arc::new(Built { library, layout })));
+    }
+
+    /// Carry out a plan: tags on, tags off, then the trash (pictures keep their tags there). The layout follows.
+    async fn carry_out(&self, plan: &Plan) -> Result<(), StoreError> {
+        let fail = |error: immich_api::ApiError| StoreError::Source(source_error(error));
+        for (tag, ids) in &plan.tag {
+            let tag_ids = self.tag_ids(std::slice::from_ref(tag)).await.map_err(fail)?;
+            self.client.tag_assets_with(&tag_ids, &ids.iter().cloned().collect::<Vec<_>>()).await.map_err(fail)?;
+        }
+        for (tag, ids) in &plan.untag {
+            let tag_ids = self.tag_ids(std::slice::from_ref(tag)).await.map_err(fail)?;
+            self.client.untag_assets(&tag_ids[0], &ids.iter().cloned().collect::<Vec<_>>()).await.map_err(fail)?;
+        }
+        if !plan.trash.is_empty() {
+            self.client.delete_assets(&plan.trash.iter().cloned().collect::<Vec<_>>(), false).await.map_err(fail)?;
+        }
+        self.update(|library| *library = plan.applied(library));
+        Ok(())
+    }
+
+    /// Delete a picture from a folder: to the trash, or, where the top folder deletes by tag, its tag (in an album
+    /// folder: its membership) comes off; one that would then show nowhere goes to the trash with its tags.
+    async fn remove(&self, path: &[String], asset_id: &str) -> Result<(), StoreError> {
+        let declaration = self.declaration();
+        let place = place_of(&declaration, path).ok_or(StoreError::NotHere)?;
+        let built = self.built().await.map_err(StoreError::Source)?;
+        let trash = || Plan { trash: [asset_id.to_owned()].into_iter().collect(), ..Plan::default() };
+        let plan = match (place.folder.delete, &place.target) {
+            (DeleteMode::Picture, _) => trash(),
+            (DeleteMode::Tag, Target::Album(album_id)) => {
+                self.client.remove_assets_from_album(album_id, &[asset_id.to_owned()]).await.map_err(|error| StoreError::Source(source_error(error)))?;
+                self.update(|library| library.albums.iter_mut().filter(|album| album.id == *album_id).for_each(|album| album.asset_ids.retain(|id| id != asset_id)));
+                return Ok(());
+            }
+            (DeleteMode::Tag, _) => tag_removal(&declaration, &built.library, path, asset_id).ok_or(StoreError::NotHere)?,
+        };
+        self.carry_out(&plan).await
+    }
+
+    /// Take a folder away: an album is deleted (its pictures stay, with their tags), an empty album made here is
+    /// forgotten, a tag folder's pictures lose its tags (or go to the trash where they would show nowhere else). The
+    /// top folders come from the declaration and stay.
+    async fn remove_folder(&self, path: &[String]) -> Result<(), StoreError> {
+        let declaration = self.declaration();
+        let last = path.last().ok_or(StoreError::NotHere)?;
+        if let Some(name) = last.strip_prefix("p:") {
+            let mut pending = self.pending.lock().expect("pending lock");
+            pending.retain(|album| !(album.parent == path[..path.len() - 1] && album.name == name));
+            return self.keep_pending(&pending).map_err(|error| StoreError::LocalFile(error.to_string()));
+        }
+        if let Some(album_id) = last.strip_prefix("a:") {
+            self.client.delete_album(album_id).await.map_err(|error| StoreError::Source(source_error(error)))?;
+            self.update(|library| library.albums.retain(|album| album.id != album_id));
+            return Ok(());
+        }
+        let built = self.built().await.map_err(StoreError::Source)?;
+        let plan = folder_removal(&declaration, &built.library, path).ok_or(StoreError::NotHere)?;
+        log::info!("{}: {} tag change(s), {} picture(s) to the trash", shown_path(&declaration, path), plan.untag.values().map(BTreeSet::len).sum::<usize>(), plan.trash.len());
+        self.carry_out(&plan).await
+    }
+
+    /// Move a picture: the tags of the old folder's path that the new one lacks come off, the new one's go on; an
+    /// album folder's membership goes with it.
+    async fn move_file(&self, from: &[String], asset_id: &str, to: &[String]) -> Result<(), StoreError> {
+        let declaration = self.declaration();
+        let (source, target) = (place_of(&declaration, from).ok_or(StoreError::NotHere)?, place_of(&declaration, to).ok_or(StoreError::NotHere)?);
+        let built = self.built().await.map_err(StoreError::Source)?;
+        let picture: BTreeSet<String> = [asset_id.to_owned()].into_iter().collect();
+        let plan = tag_swap(&declaration, &built.library, from, to, &picture).ok_or(StoreError::NotHere)?;
+        let fail = |error: immich_api::ApiError| StoreError::Source(source_error(error));
+        if let Target::Album(album_id) = &source.target {
+            if target.target != source.target {
+                self.client.remove_assets_from_album(album_id, &[asset_id.to_owned()]).await.map_err(fail)?;
+                self.update(|library| library.albums.iter_mut().filter(|album| album.id == *album_id).for_each(|album| album.asset_ids.retain(|id| id != asset_id)));
+            }
+        }
+        self.carry_out(&plan).await?;
+        match &target.target {
+            Target::Album(album_id) if source.target != target.target => {
+                self.client.add_assets_to_album(album_id, &[asset_id.to_owned()]).await.map_err(fail)?;
+                self.update(|library| library.albums.iter_mut().filter(|album| album.id == *album_id).for_each(|album| album.asset_ids.push(asset_id.to_owned())));
+            }
+            Target::Pending(name) => {
+                let (album_id, made) = self.join_pending(&to[..to.len() - 1], name, asset_id).await.map_err(fail)?;
+                self.update(|library| {
+                    library.albums.extend(made);
+                    library.albums.iter_mut().filter(|album| album.id == album_id).for_each(|album| album.asset_ids.push(asset_id.to_owned()));
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Move or rename a folder. In place, a tag folder renames its tag in Immich (every top folder follows) and an
+    /// album or an empty album made here is renamed. Elsewhere, a tag folder keeps its name and its pictures change
+    /// that tag, and an album's pictures change the tags of its place. Anything else is refused, never answered with
+    /// EXDEV: a program would then copy and delete file by file, and a delete of a picture is a delete.
+    async fn move_folder(&self, from: &[String], parent: &[String], name: &str) -> Result<(), StoreError> {
+        let declaration = self.declaration();
+        let (last, from_parent) = from.split_last().ok_or(StoreError::NotHere)?;
+        let in_place = from_parent == parent;
+        let fail = |error: immich_api::ApiError| StoreError::Source(source_error(error));
+        if let Some(old) = last.strip_prefix("p:") {
+            if in_place && old == name {
+                return Ok(());
+            }
+            let target = place_of(&declaration, parent).ok_or(StoreError::NotHere)?;
+            if target.target != Target::Folder || self.name_taken(parent, name) {
+                return Err(if target.target != Target::Folder { StoreError::NotHere } else { StoreError::Exists });
+            }
+            let mut pending = self.pending.lock().expect("pending lock");
+            for album in pending.iter_mut().filter(|album| album.parent == from_parent && album.name == old) {
+                album.parent = parent.to_vec();
+                album.name = name.to_owned();
+            }
+            return self.keep_pending(&pending).map_err(|error| StoreError::LocalFile(error.to_string()));
+        }
+        let built = self.built().await.map_err(StoreError::Source)?;
+        if let Some(album_id) = last.strip_prefix("a:") {
+            let album = built.library.albums.iter().find(|album| album.id == album_id).ok_or(StoreError::NotHere)?;
+            if !in_place {
+                let target = place_of(&declaration, parent).ok_or(StoreError::NotHere)?;
+                if target.target != Target::Folder {
+                    return Err(StoreError::NotHere);
+                }
+                let pictures: BTreeSet<String> = album.asset_ids.iter().cloned().collect();
+                let plan = tag_swap(&declaration, &built.library, from_parent, parent, &pictures).ok_or(StoreError::NotHere)?;
+                self.carry_out(&plan).await?;
+            }
+            if name != album.name {
+                if self.name_taken(parent, name) {
+                    return Err(StoreError::Exists);
+                }
+                self.client.update_album(album_id, &AlbumChanges { name: Some(name.to_owned()), ..AlbumChanges::default() }).await.map_err(fail)?;
+                self.update(|library| library.albums.iter_mut().filter(|album| album.id == album_id).for_each(|album| album.name = name.to_owned()));
+            }
+            return Ok(());
+        }
+        let value = last.strip_prefix("t:").ok_or(StoreError::NotHere)?;
+        if in_place {
+            return self.rename_tag(value, name).await;
+        }
+        if name != value {
+            return Err(StoreError::NotHere);
+        }
+        let target: Vec<String> = [parent, &[tag_key(value)][..]].concat();
+        let pictures = pictures_under(&built.layout, from);
+        let plan = tag_swap(&declaration, &built.library, from, &target, &pictures).ok_or(StoreError::NotHere)?;
+        self.carry_out(&plan).await
+    }
+
+    /// Whether a folder in the folder at `path` has this name already (case ignored): a declared tag folder, an album,
+    /// an empty album made here.
+    fn name_taken(&self, path: &[String], name: &str) -> bool {
+        let wanted = clash_key(name);
+        let listed = self.fresh().and_then(|built| built.layout.listings.get(path).map(|listing| listing.folders.iter().map(|folder| folder.name.clone()).collect::<Vec<_>>()));
+        let listed = listed.unwrap_or_else(|| {
+            build(&self.declaration(), &Library::default()).listings.get(path).map(|listing| listing.folders.iter().map(|folder| folder.name.clone()).collect()).unwrap_or_default()
+        });
+        let pending = self.pending.lock().expect("pending lock");
+        listed.iter().chain(pending.iter().filter(|album| album.parent == path).map(|album| &album.name)).any(|taken| clash_key(taken) == wanted)
+    }
+
+    /// Rename a declared tag in Immich. The drives follow it by its id; the declaration itself is changed by its
+    /// keeper: the change it needs is logged and written to `declaration.proposed.toml` in this drive's state.
+    async fn rename_tag(&self, value: &str, name: &str) -> Result<(), StoreError> {
+        if name == value {
+            return Ok(());
+        }
+        let declaration = self.declaration();
+        if name.is_empty() || name.contains('/') || name.trim() != name || name.starts_with('.') {
+            return Err(StoreError::NotHere);
+        }
+        if declaration.tags().iter().any(|tag| clash_key(tag) == clash_key(name)) {
+            return Err(StoreError::Exists);
+        }
+        let tag_id = self.tag_ids(&[value.to_owned()]).await.map_err(|error| StoreError::Source(source_error(error)))?.remove(0);
+        self.client.update_tag(&tag_id, &TagChanges { name: Some(name.to_owned()), ..TagChanges::default() }).await.map_err(|error| StoreError::Source(source_error(error)))?;
+        self.tag_ids.lock().expect("tag lock").clear();
+        let declared = self.known.lock().expect("known tags lock").iter().find(|(_, id)| **id == tag_id).map(|(declared, _)| declared.clone()).unwrap_or_else(|| value.to_owned());
+        let proposed = self.declared.renamed(&declared, name);
+        let file = self.state.join("declaration.proposed.toml");
+        if let Err(error) = write_durably(&file, proposed.to_toml().as_bytes()) {
+            log::warn!("could not write {}: {error}", file.display());
+        }
+        log::warn!("the tag {declared} is now {name} in Immich: the declaration should say so (written to {})", file.display());
+        *self.effective.lock().expect("declaration lock") = Arc::new(declaration.renamed(value, name));
+        self.update(|library| {
+            for picture in library.pictures.values_mut() {
+                if picture.tags.remove(value) {
+                    picture.tags.insert(name.to_owned());
+                }
+            }
+        });
+        Ok(())
     }
 
     /// Keep a file in the outbox: its bytes and what it is, both on disk before the writer is told it is saved.
@@ -386,7 +637,7 @@ impl TreeExtension for Drive {
     }
 
     fn takes_files(&self, path: &[String]) -> bool {
-        place_of(&self.inner.declaration, path).is_some()
+        place_of(&self.inner.declaration(), path).is_some()
     }
 
     fn swallows(&self, name: &str) -> bool {
@@ -399,6 +650,22 @@ impl TreeExtension for Drive {
 
     fn make_folder(&self, path: &[String], name: &str) -> Result<String, StoreError> {
         self.inner.make_folder(path, name)
+    }
+
+    fn remove<'a>(&'a self, path: &'a [String], asset_id: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.inner.remove(path, asset_id))
+    }
+
+    fn remove_folder<'a>(&'a self, path: &'a [String]) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.inner.remove_folder(path))
+    }
+
+    fn move_file<'a>(&'a self, from: &'a [String], asset_id: &'a str, to: &'a [String]) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.inner.move_file(from, asset_id, to))
+    }
+
+    fn move_folder<'a>(&'a self, from: &'a [String], parent: &'a [String], name: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.inner.move_folder(from, parent, name))
     }
 
     fn connection(&self, online: bool) {
@@ -448,7 +715,7 @@ mod tests {
         };
         let picture = Picture { asset, tags: ["photos".to_string()].into_iter().collect() };
         let album = AlbumInfo { id: "al".into(), name: name.into(), created_at: Utc::now(), foreign_owner: None, asset_ids: vec!["p1".into()] };
-        Library { pictures: [("p1".to_string(), picture)].into_iter().collect(), albums: vec![album] }
+        Library { pictures: [("p1".to_string(), picture)].into_iter().collect(), albums: vec![album], tags: Vec::new() }
     }
 
     #[test]
@@ -494,6 +761,21 @@ mod tests {
         assert!(again.list(&path(&["f:photos"])).await.unwrap().folders.iter().any(|folder| folder.key == "p:Party"));
         again.connection(false);
         assert!(matches!(again.make_folder(&path(&["f:photos"]), "Later"), Err(StoreError::Source(SourceError::Offline(_)))));
+    }
+
+    #[test]
+    fn a_tag_renamed_in_immich_is_followed_by_its_id_across_a_restart() {
+        let state = state();
+        let drive = drive(&state);
+        drive.inner.follow(&[("id-laptop".into(), "laptop".into()), ("id-photos".into(), "photos".into())]);
+        assert_eq!(drive.inner.declaration().kinds["device"].tags, ["laptop", "desktop"]);
+        let again = self::drive(&state);
+        again.inner.follow(&[("id-laptop".into(), "notebook".into()), ("id-photos".into(), "pictures".into())]);
+        let followed = again.inner.declaration();
+        assert_eq!(followed.kinds["device"].tags, ["notebook", "desktop"]);
+        assert_eq!((followed.folders[1].name.as_str(), followed.folders[1].tag()), ("photos", "pictures"), "the folder keeps its name");
+        assert!(again.takes_files(&path(&["f:screenshots", "t:notebook"])));
+        assert!(!again.takes_files(&path(&["f:screenshots", "t:laptop"])));
     }
 
     #[tokio::test]

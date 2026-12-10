@@ -46,6 +46,8 @@ pub struct LibraryChanges {
     /// Something changed whose place is unknown (an Asset deleted for good, or the server asking for a full resync):
     /// every listing is read again.
     pub everything: bool,
+    /// The tags, or which Assets carry them, may have changed (watched for an extension that lays out by tags).
+    pub tags_changed: bool,
 }
 
 impl LibraryChanges {
@@ -60,6 +62,9 @@ impl LibraryChanges {
 pub struct Watched {
     pub archive: bool,
     pub favorites: bool,
+    /// The tags: one request per poll (an unchanged list is a `304`), and with a session the stream's metadata
+    /// records, which a tag change rewrites.
+    pub tags: bool,
 }
 
 /// The library, as Immich presents it.

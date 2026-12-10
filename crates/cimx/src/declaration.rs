@@ -129,8 +129,6 @@ pub enum DeclarationError {
     UnknownKind { folder: String, kind: String },
     #[error("the folder `{folder}` uses the kind `{kind}` on two levels")]
     KindTwice { folder: String, kind: String },
-    #[error("the kind `{0}` has no tags")]
-    EmptyKind(String),
     #[error("the tag `{tag}` is declared twice: {first} and {second}; one tag must mean one thing")]
     Ambiguous { tag: String, first: String, second: String },
 }
@@ -169,10 +167,8 @@ impl Declaration {
                 None => Ok(()),
             }
         };
+        // A kind may have no tags yet: its level then shows no folders until it gets some.
         for (kind_name, kind) in &self.kinds {
-            if kind.tags.is_empty() {
-                return Err(DeclarationError::EmptyKind(kind_name.clone()));
-            }
             for tag in &kind.tags {
                 claim(tag, format!("a tag of the kind `{kind_name}`"))?;
             }
@@ -202,6 +198,21 @@ impl Declaration {
         let folders = self.folders.iter().map(|folder| folder.tag().to_owned());
         let kinds = self.kinds.values().flat_map(|kind| kind.tags.iter().cloned());
         folders.chain(kinds).collect()
+    }
+
+    /// The declaration with the tag `old` named `new` wherever it is declared: a kind's value, or a top folder's tag
+    /// (the folder keeps its name).
+    pub fn renamed(&self, old: &str, new: &str) -> Declaration {
+        let mut renamed = self.clone();
+        for kind in renamed.kinds.values_mut() {
+            for tag in kind.tags.iter_mut().filter(|tag| *tag == old) {
+                *tag = new.to_owned();
+            }
+        }
+        for folder in renamed.folders.iter_mut().filter(|folder| folder.tag() == old) {
+            folder.tag = Some(new.to_owned());
+        }
+        renamed
     }
 
     /// The kind a tag belongs to, if it is a level's value.
@@ -279,6 +290,15 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_tag_is_renamed_wherever_it_is_declared() {
+        let declaration = Declaration::parse(EXAMPLE).unwrap();
+        let renamed = declaration.renamed("laptop", "notebook").renamed("photos", "pictures");
+        assert_eq!(renamed.kinds["device"].tags, ["notebook", "desktop"]);
+        assert_eq!((renamed.folders[1].name.as_str(), renamed.folders[1].tag()), ("photos", "pictures"));
+        assert!(renamed.validate().is_ok());
+    }
+
+    #[test]
     fn it_survives_being_written_and_read_again() {
         let declaration = Declaration::parse(EXAMPLE).unwrap();
         assert_eq!(Declaration::parse(&declaration.to_toml()).unwrap(), declaration);
@@ -353,7 +373,7 @@ mod tests {
             refused("[kinds.k]\ntags = [\"v\"]\n[[folders]]\nname = \"a\"\nlevels = [\"k\", \"k\"]\n"),
             DeclarationError::KindTwice { .. }
         ));
-        assert!(matches!(refused("[kinds.k]\ntags = []\n[[folders]]\nname = \"a\"\n"), DeclarationError::EmptyKind(_)));
+        assert!(Declaration::parse("[kinds.k]\ntags = []\n[[folders]]\nname = \"a\"\nlevels = [\"k\"]\n").is_ok(), "a kind may be empty for now");
         assert!(matches!(refused("[[folders]]\nname = \"a\"\ncolour = \"red\"\n"), DeclarationError::Unparsable(_)));
         assert!(matches!(refused("[[folders]]\nname = \"a\"\ndelete = \"purge\"\n"), DeclarationError::Unparsable(_)));
     }

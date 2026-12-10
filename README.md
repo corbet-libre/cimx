@@ -41,7 +41,7 @@ Upstream's licence, notices and credits are kept as they came. Per-file declarat
 A TOML file. Tags are plain labels, never paths. A top folder stands for one tag (its name, or `tag`); `levels`
 names the kind of tag of each level below it, from the top down. Every declared value shows as a folder, even when
 empty. `duplicates` (`add`, the default, or `refuse`) says what putting in a file the library already holds does
-there; `delete` (`picture` or `tag`) says what deleting a file will do (read and checked; deleting is not built yet).
+there; `delete` (`picture`, the default, or `tag`) says what deleting a file there does.
 
 ```toml
 [kinds.device]
@@ -94,6 +94,8 @@ cimx apply -d layout.toml --apply       # create them; running it again creates 
 cimx hunt -d layout.toml                # pictures and albums the tree cannot place, and albums other users own
 cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands for
 cimx where -d layout.toml <asset id>    # every path a picture shows at
+cimx rmdir -d layout.toml screenshots/laptop [--apply]   # what deleting that folder does (dry run), or do it
+cimx rename -d layout.toml laptop notebook [--apply]     # the declaration after a tag rename, or rename it in Immich
 ```
 
 The server and an API key come from `--server` and `--key-file` (a file readable by its owner only), or
@@ -117,7 +119,28 @@ sections.
 | Save a file that is not a photo or video | Refused before a byte is copied ("Operation not supported") |
 | Save `desktop.ini`, `.DS_Store`, `Thumbs.db` or `._*` | Accepted and thrown away: nothing is uploaded, nothing is shown |
 
-Deleting, moving, copying inside the drive and renaming are refused for now.
+### Changing the tree
+
+| You do | What happens |
+|---|---|
+| Delete a file | `delete = "picture"`: the picture goes to Immich's trash and shows nowhere. `"tag"`: the top folder's tag comes off (in an album folder: the album membership), and the picture stays wherever else it shows; one that would then show nowhere goes to the trash with its tags |
+| Delete a tag folder (`rmdir`, also when not empty, or `cimx rmdir`) | Its tag comes off every picture in it and below it (in a `strict` tree also their deeper levels' tags that no other top folder of theirs uses). A picture that would then show nowhere but in the folders above goes to the trash instead, with its tags, so restoring it puts it back. The folder itself is declared, so it is still there, empty |
+| Delete an album folder | The album is deleted; its pictures stay, with their tags |
+| Move a file to another folder | The old folder's tags that the new one lacks come off, the new one's go on; album folders add or remove the membership. Across top folders too |
+| Move a tag folder into another folder (same name) | Every picture in it changes the tags of the two paths; deeper tags stay |
+| Move an album folder | Its pictures change the tags of the album's place |
+| Rename a tag folder in place | The tag is renamed in Immich, so every top folder that uses it follows. Other drives follow by the tag's id; the declaration must be changed to match: the drive writes the declaration it implies to `declaration.proposed.toml` in its state folder, and `cimx rename <old> <new>` prints it |
+| Rename an album folder | The album is renamed |
+| Copy a file inside the drive | It reads the picture and saves it into the target folder: in an `add` folder it gets that folder's tags, still one picture; in a `refuse` folder it fails with "File exists" |
+| Rename a file | Refused for now ("Operation not permitted") |
+
+A move that is not one of these is refused, never answered with "cross-device link": a program would then copy and
+delete file by file, and a delete of a picture is a delete. Top folders come from the declaration and cannot be
+deleted, moved or renamed in the drive.
+
+Changes made in Immich show within one poll of the mount (ten seconds): its tag list is watched, and with a session
+also each picture's metadata, which a tag change rewrites. With an API key, a tag put on or taken off a picture in
+Immich shows within the layout's freshness window (ten minutes).
 
 ### Building and testing
 

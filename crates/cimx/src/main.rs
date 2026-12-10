@@ -14,8 +14,10 @@ use immich_api::{Client, Credential};
 use immich_mount_core::tree::{extension_names, ExtensionListing};
 
 use cimx::declaration::Declaration;
+use cimx::drive::Drive;
+use immich_mount_core::tree::TreeExtension;
 use cimx::gallery::{create_tags, missing_tags, read_library};
-use cimx::layout::{build, explain, Layout, Library};
+use cimx::layout::{build, explain, folder_removal, Layout, Library};
 
 const USER_AGENT: &str = concat!("cimx/", env!("CARGO_PKG_VERSION"));
 
@@ -53,6 +55,21 @@ enum Command {
     Explain { path: String },
     /// Every path a picture shows at, by its Asset id.
     Where { asset_id: String },
+    /// Take a folder away, as `rmdir` in the drive does: a tag folder's pictures lose its tags (those that would then
+    /// show nowhere else go to the trash, with their tags); an album is deleted. A dry run unless --apply is given.
+    Rmdir {
+        path: String,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Rename a declared tag in Immich, and print the declaration as it must then read. A dry run unless --apply is
+    /// given.
+    Rename {
+        old: String,
+        new: String,
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 fn main() {
@@ -124,6 +141,49 @@ fn run(cli: Cli) -> Result<()> {
                     println!("{line}");
                 }
             }
+        }
+        Command::Rmdir { path, apply } => {
+            let library = runtime.block_on(read_library(&client, false))?;
+            let layout = build(&declaration, &library);
+            let names = Names::new(&layout, &library);
+            let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
+            let keys = names.keys_at(&segments).with_context(|| format!("no folder {path}"))?;
+            let plan = folder_removal(&declaration, &library, &keys);
+            match &plan {
+                Some(plan) if cli.json => println!("{}", serde_json::to_string_pretty(plan)?),
+                Some(plan) => {
+                    for (tag, ids) in &plan.untag {
+                        println!("untag {tag}: {} picture(s)", ids.len());
+                    }
+                    println!("trash: {} picture(s)", plan.trash.len());
+                }
+                None => println!("{path} is no tag folder: an album is deleted, its pictures stay"),
+            }
+            if apply {
+                let state = std::env::temp_dir().join(format!("cimx-{}", std::process::id()));
+                let drive = Drive::new(declaration.clone(), client.clone(), &state)?;
+                runtime.block_on(drive.remove_folder(&keys)).map_err(|error| anyhow::anyhow!("{path}: {error}"))?;
+                eprintln!("done");
+            } else {
+                eprintln!("dry run; --apply to do it");
+            }
+        }
+        Command::Rename { old, new, apply } => {
+            let renamed = declaration.renamed(&old, &new);
+            renamed.validate()?;
+            if renamed == declaration {
+                bail!("{old} is not a declared tag");
+            }
+            if apply {
+                let tags = runtime.block_on(client.tags())?;
+                let tag = tags.iter().find(|tag| tag.value == old).with_context(|| format!("Immich has no tag {old}"))?;
+                let changes = immich_api::TagChanges { name: Some(new.clone()), ..immich_api::TagChanges::default() };
+                runtime.block_on(client.update_tag(&tag.id, &changes))?;
+                eprintln!("renamed {old} to {new} in Immich; the declaration must now read:");
+            } else {
+                eprintln!("dry run; --apply to rename it in Immich. The declaration would then read:");
+            }
+            print!("{}", renamed.to_toml());
         }
         Command::Where { asset_id } => {
             let library = runtime.block_on(read_library(&client, false))?;

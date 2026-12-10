@@ -323,7 +323,7 @@ impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
 
     /// The sections the change poll must watch, because this tree shows them.
     pub fn watched(&self) -> Watched {
-        Watched { archive: self.config.show_archive, favorites: self.config.show_favorites }
+        Watched { archive: self.config.show_archive, favorites: self.config.show_favorites, tags: self.extension.is_some() }
     }
 
     /// Where names and listings are kept: the metadata store, which also holds the macOS edition's journal.
@@ -903,6 +903,22 @@ pub trait TreeExtension: Send + Sync {
     }
     /// The server became reachable (`true`) or not (`false`), as the mount's poll sees it.
     fn connection(&self, _online: bool) {}
+    /// Delete the picture `asset_id` shown in the folder at `path`.
+    fn remove<'a>(&'a self, _path: &'a [String], _asset_id: &'a str) -> futures_util::future::BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::NotHere) })
+    }
+    /// Delete the folder at `path`, whatever it holds.
+    fn remove_folder<'a>(&'a self, _path: &'a [String]) -> futures_util::future::BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::NotHere) })
+    }
+    /// Move the picture `asset_id` from the folder at `from` into the folder at `to`.
+    fn move_file<'a>(&'a self, _from: &'a [String], _asset_id: &'a str, _to: &'a [String]) -> futures_util::future::BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::NotHere) })
+    }
+    /// Move or rename the folder at `from` to `name` in the folder at `parent`.
+    fn move_folder<'a>(&'a self, _from: &'a [String], _parent: &'a [String], _name: &'a str) -> futures_util::future::BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::NotHere) })
+    }
 }
 
 /// The names of one extension folder's entries, by folder key and Asset id. Files are named by their original names;
@@ -1270,7 +1286,7 @@ mod tests {
         config.show_favorites = true;
         let entries = tree(FakeLibrary::default(), config.clone()).list(&NodeKey::Root).await.unwrap();
         assert_eq!(names(&entries), ["Albums", "Archive", "Favorites", "People", "Photos"]);
-        assert_eq!(tree(FakeLibrary::default(), config).watched(), Watched { archive: true, favorites: true });
+        assert_eq!(tree(FakeLibrary::default(), config).watched(), Watched { archive: true, favorites: true, tags: false });
     }
 
     #[tokio::test]

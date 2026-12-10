@@ -72,6 +72,8 @@ struct PollState {
     archive: Option<WatchedBuckets>,
     /// The favorites' buckets, while they are watched.
     favorites: Option<WatchedBuckets>,
+    /// The tag list's ETag, while tags are watched.
+    tags_etag: Option<String>,
 }
 
 /// What the poll saw of a watched section's buckets: their ETag, and the months that hold Assets, with counts, in
@@ -203,6 +205,14 @@ impl ImmichSource {
             poll.albums = albums;
             poll.albums_etag = etag;
         }
+        if watched.tags {
+            if let Fetched::Changed { etag, .. } = self.client.tags_if_changed(poll.tags_etag.as_deref()).await.map_err(source_error)? {
+                changes.tags_changed = poll.started && poll.tags_etag.is_some();
+                poll.tags_etag = etag;
+            }
+        } else {
+            poll.tags_etag = None;
+        }
         if let Some((counts, etag)) = new_buckets {
             poll.month_counts = counts;
             poll.buckets_etag = etag;
@@ -213,7 +223,7 @@ impl ImmichSource {
         if self.client.credential().is_some_and(|credential| matches!(credential, immich_api::Credential::Session(_))) {
             // Sessions also follow the sync stream, which is exact: deletions and album membership included. Running
             // out of time is not being offline: the server answered the requests above.
-            match tokio::time::timeout(SYNC_LIMIT, self.follow_sync_stream(&mut changes, poll.sync_baseline_done)).await {
+            match tokio::time::timeout(SYNC_LIMIT, self.follow_sync_stream(&mut changes, poll.sync_baseline_done, watched.tags)).await {
                 Ok(Ok(())) => poll.sync_baseline_done = true,
                 Ok(Err(error)) => log::debug!("sync stream: {error}"),
                 Err(_) => log::debug!("sync stream: still reading; the next poll goes on from the last ack"),
@@ -242,8 +252,11 @@ impl ImmichSource {
 
     /// Read the sync stream's records since the last ack into `changes`, then ack them (ARCHITECTURE.md, "Freshness").
     /// The first stream of a run only sets the baseline: it is acked without changes, since nothing is cached yet.
-    async fn follow_sync_stream(&self, changes: &mut LibraryChanges, started: bool) -> Result<(), ApiError> {
-        let mut stream = self.client.sync_stream(&["AssetsV2", "AlbumToAssetsV1"], false).await?;
+    async fn follow_sync_stream(&self, changes: &mut LibraryChanges, started: bool, tags: bool) -> Result<(), ApiError> {
+        // A tag put on or taken off an Asset rewrites its metadata record, so the extension's tags follow it.
+        let kinds: &[&str] = if tags { &["AssetsV2", "AlbumToAssetsV1", "AssetExifsV1"] } else { &["AssetsV2", "AlbumToAssetsV1"] };
+        let mut stream = self.client.sync_stream(kinds, false).await?;
+        let mut tags_changed = false;
         let mut last_acks: HashMap<String, String> = HashMap::new();
         let mut months: HashSet<YearMonth> = changes.months.iter().copied().collect();
         let mut albums: HashSet<String> = changes.albums.iter().cloned().collect();
@@ -260,7 +273,10 @@ impl ImmichSource {
                     changes.everything = true;
                     "AssetDeleteV1".to_owned()
                 }
-                immich_api::SyncRecord::AssetExifV1(_) => "AssetExifV1".to_owned(),
+                immich_api::SyncRecord::AssetExifV1(_) => {
+                    tags_changed = tags;
+                    "AssetExifV1".to_owned()
+                }
                 immich_api::SyncRecord::SyncResetV1 => {
                     changes.everything = true;
                     "SyncResetV1".to_owned()
@@ -284,6 +300,7 @@ impl ImmichSource {
         if started {
             changes.months = months.into_iter().collect();
             changes.albums = albums.into_iter().collect();
+            changes.tags_changed |= tags_changed;
         } else {
             changes.everything = false;
         }

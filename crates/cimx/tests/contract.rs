@@ -173,3 +173,62 @@ fn the_test_pictures_are_distinct_files_with_a_png_signature() {
     assert!(first.starts_with(b"\x89PNG\r\n\x1a\n") && first.ends_with(&[0xae, 0x42, 0x60, 0x82]));
     assert_ne!(first, second);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let (shots, pics, one, two, three) = (format!("cxs{run}"), format!("cxp{run}"), format!("cxa{run}"), format!("cxb{run}"), format!("cxc{run}"));
+    let declaration = Declaration::parse(&format!(
+        "[kinds.device]\ntags = [\"{one}\", \"{two}\"]\n[[folders]]\nname = \"{shots}\"\nlevels = [\"device\"]\ndelete = \"tag\"\n[[folders]]\nname = \"{pics}\"\n"
+    ))
+    .unwrap();
+    let state = std::env::temp_dir().join(format!("cimx-contract-state3-{run}"));
+    let drive = Drive::new(declaration.clone(), client.clone(), &state).unwrap();
+    let (shots_key, pics_key) = (top_key(&declaration.folders[0]), top_key(&declaration.folders[1]));
+    let (at_one, at_two, pics_only) = (vec![shots_key.clone(), tag_key(&one)], vec![shots_key.clone(), tag_key(&two)], vec![pics_key.clone()]);
+    let now = chrono::Utc::now();
+    let mut names = Vec::new();
+    for (index, folder) in [&at_one, &at_one, &pics_only].into_iter().enumerate() {
+        let name = format!("del-{run}-{index}.png");
+        assert_eq!(drive.store(folder, &unique_png(&format!("{run}-del-{index}")), &name, now).await, Ok(Stored::Placed));
+        names.push(name);
+    }
+    // The second picture is in both top folders.
+    assert_eq!(drive.store(&pics_only, &unique_png(&format!("{run}-del-1")), "again.png", now).await, Ok(Stored::Placed));
+    let ids = |library: &cimx::layout::Library| -> Vec<String> {
+        names.iter().map(|name| library.pictures.iter().find(|(_, picture)| picture.asset.original_file_name == *name).map(|(id, _)| id.clone()).unwrap_or_default()).collect()
+    };
+    let library = read_library(&client, false).await.unwrap();
+    let [first, second, third]: [String; 3] = ids(&library).try_into().unwrap();
+
+    // `pics` deletes the picture: to the trash, shown nowhere.
+    drive.remove(&pics_only, &third).await.unwrap();
+    // `shots` deletes by tag: the second stays in `pics`.
+    drive.remove(&at_one, &second).await.unwrap();
+    // A move within `shots` swaps the device.
+    drive.move_file(&at_one, &first, &at_two).await.unwrap();
+    let library = read_library(&client, false).await.unwrap();
+    let layout = build(&declaration, &library);
+    assert!(!library.pictures.contains_key(&third), "trashed");
+    assert_eq!(layout.paths_of(&second), std::slice::from_ref(&pics_only));
+    assert_eq!(layout.paths_of(&first), std::slice::from_ref(&at_two));
+
+    // Renaming the tag folder renames the tag in Immich.
+    drive.move_folder(&at_two, std::slice::from_ref(&shots_key), &three).await.unwrap();
+    let renamed = declaration.renamed(&two, &three);
+    let library = read_library(&client, false).await.unwrap();
+    assert!(library.tags.iter().any(|(_, value)| *value == three));
+    assert_eq!(build(&renamed, &library).paths_of(&first), [vec![shots_key.clone(), tag_key(&three)]]);
+
+    // Taking the folder away: the first shows nowhere else, so it goes to the trash with its tags.
+    let drive = Drive::new(renamed.clone(), client.clone(), &state).unwrap();
+    drive.remove_folder(&[shots_key.clone(), tag_key(&three)]).await.unwrap();
+    let library = read_library(&client, false).await.unwrap();
+    assert!(!library.pictures.contains_key(&first));
+
+    for tag in client.tags().await.unwrap().into_iter().filter(|tag| [&shots, &pics, &one, &three].contains(&&tag.value)) {
+        client.delete_tag(&tag.id).await.unwrap();
+    }
+}

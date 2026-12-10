@@ -627,6 +627,24 @@ fn staged_kind(file: &StagedFile) -> EntryKind {
     EntryKind::File { asset_id: String::new(), size: Some(file.size), modified: chrono::DateTime::<chrono::Utc>::from(file.modified) }
 }
 
+/// The entry named `name` in an extension's folder, from its listing.
+async fn entry_named<Library, Names>(tree: Arc<Tree<Library, Names>>, folder: NodeKey, name: &str, patience: &ListingPatience) -> Result<Entry, Errno>
+where
+    Library: LibrarySource + 'static,
+    Names: NameMemory + 'static,
+{
+    match list_detached(tree, folder, within(LISTING_DEADLINE, 1), patience).await {
+        Ok(Ok(entries)) => entries.into_iter().find(|entry| entry.name == name).ok_or(Errno::ENOENT),
+        Ok(Err(error)) => Err(errno_for(&error)),
+        Err(_) => Err(Errno::EIO),
+    }
+}
+
+/// Everything an extension laid out is read again: a folder changed, and with it any number of listings.
+fn forget_extension<Library: LibrarySource, Names: NameMemory>(tree: &Tree<Library, Names>) {
+    tree.apply_changes(&immich_mount_core::source::LibraryChanges { everything: true, ..Default::default() });
+}
+
 /// The error a program sees for a file or folder an extension did not take.
 fn errno_for_store(error: &StoreError) -> Errno {
     match error {
@@ -1347,6 +1365,33 @@ where
         };
         let Some(uploads) = &self.uploads else { return reply.error(Errno::EROFS) };
         let Some((id, file)) = uploads.staging.find(&folder, name) else {
+            // A picture or folder of an extension, moved within it: the extension moves it (changes its tags).
+            if let (Some((extension, from)), Some((_, to))) = (self.extension_at(&folder), self.extension_at(&new_folder)) {
+                if flags.contains(RenameFlags::RENAME_EXCHANGE) || flags.contains(RenameFlags::RENAME_WHITEOUT) {
+                    return reply.error(Errno::EINVAL);
+                }
+                let (tree, patience, name) = (self.tree.clone(), self.listing_patience.clone(), name.to_owned());
+                return self.spawn(async move {
+                    let entry = match entry_named(tree.clone(), folder.clone(), &name, &patience).await {
+                        Ok(entry) => entry,
+                        Err(errno) => return reply.error(errno),
+                    };
+                    let moved = match (&entry.kind, &entry.node) {
+                        // Renaming a file is not a move: its name is the picture's real name (a later stage).
+                        (EntryKind::File { .. }, _) if name != new_name => return reply.error(Errno::EPERM),
+                        (EntryKind::File { asset_id, .. }, _) => extension.move_file(&from, asset_id, &to).await,
+                        (EntryKind::Folder, NodeKey::Extension(child)) => extension.move_folder(child, &to, &new_name).await,
+                        _ => return reply.error(Errno::EPERM),
+                    };
+                    match moved {
+                        Ok(()) => {
+                            forget_extension(&tree);
+                            reply.ok()
+                        }
+                        Err(error) => reply.error(errno_for_store(&error)),
+                    }
+                });
+            }
             return reply.error(self.refusal(&folder));
         };
         if file.is_receipt() {
@@ -1407,6 +1452,27 @@ where
                 Ok(()) => reply.ok(),
                 Err(errno) => reply.error(Errno::from_i32(errno)),
             },
+            // A picture in an extension's folder: the extension deletes it, as its folder declares.
+            (None, Some(_)) if self.extension_at(&folder).is_some() => {
+                let (Some((extension, path)), Some(name)) = (self.extension_at(&folder), name.to_str().map(str::to_owned)) else {
+                    return reply.error(Errno::ENOENT);
+                };
+                let (tree, patience) = (self.tree.clone(), self.listing_patience.clone());
+                self.spawn(async move {
+                    let entry = match entry_named(tree.clone(), folder.clone(), &name, &patience).await {
+                        Ok(entry) => entry,
+                        Err(errno) => return reply.error(errno),
+                    };
+                    let EntryKind::File { asset_id, .. } = entry.kind else { return reply.error(Errno::EISDIR) };
+                    match extension.remove(&path, &asset_id).await {
+                        Ok(()) => {
+                            tree.invalidate(&folder);
+                            reply.ok()
+                        }
+                        Err(error) => reply.error(errno_for_store(&error)),
+                    }
+                });
+            }
             _ => reply.error(self.refusal(&folder)),
         }
     }
@@ -1529,6 +1595,27 @@ where
                 }
                 Err(errno) => reply.error(Errno::from_i32(errno)),
             },
+            // A folder of an extension: the extension takes it away, whatever it holds (the kernel leaves that to us).
+            None if self.uploads.is_some() && self.extension_at(&folder).is_some() => {
+                let (Some((extension, _)), Some(name)) = (self.extension_at(&folder), name.to_str().map(str::to_owned)) else {
+                    return reply.error(Errno::ENOENT);
+                };
+                let (tree, patience) = (self.tree.clone(), self.listing_patience.clone());
+                self.spawn(async move {
+                    let child = match entry_named(tree.clone(), folder, &name, &patience).await {
+                        Ok(Entry { node: NodeKey::Extension(child), kind: EntryKind::Folder, .. }) => child,
+                        Ok(_) => return reply.error(Errno::ENOTDIR),
+                        Err(errno) => return reply.error(errno),
+                    };
+                    match extension.remove_folder(&child).await {
+                        Ok(()) => {
+                            forget_extension(&tree);
+                            reply.ok()
+                        }
+                        Err(error) => reply.error(errno_for_store(&error)),
+                    }
+                });
+            }
             None => reply.error(self.refusal(&folder)),
         }
     }

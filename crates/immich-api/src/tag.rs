@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
-use crate::client::Client;
+use crate::client::{Client, Fetched};
 use crate::error::ApiError;
 use crate::wire::{endpoints, BulkIdResult, BulkIds, Endpoint};
 
@@ -76,6 +76,11 @@ impl Client {
     /// Every tag of the user (`GET /tags`). Needs `tag.read`.
     pub async fn tags(&self) -> Result<Vec<Tag>, ApiError> {
         self.call(Method::GET, &["tags"], &[]).await
+    }
+
+    /// [`Client::tags`], unless nothing changed since `etag` (the server answers 304 then). Needs `tag.read`.
+    pub async fn tags_if_changed(&self, etag: Option<&str>) -> Result<Fetched<Vec<Tag>>, ApiError> {
+        self.get_json_if_changed(&["tags"], &[], etag).await
     }
 
     /// One tag (`GET /tags/{id}`). Needs `tag.read`.
