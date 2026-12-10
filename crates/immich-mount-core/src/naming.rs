@@ -113,18 +113,33 @@ pub struct NameRequest {
     pub is_file: bool,
 }
 
-/// Assign every entry in one folder a unique name.
+/// How a clash counter is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CounterStyle {
+    /// `IMG_0001-1.JPG`, a folder `Anna-1`: the counter starts at 1.
+    Dash,
+    /// `IMG_0001 (2).JPG`, a folder `Anna (2)`: the counter starts at 2, and its form stays apart from numbers a name
+    /// carries itself.
+    Parenthesised,
+}
+
+/// Assign every entry in one folder a unique name, with `-1`, `-2` counters.
+pub fn assign_names(requests: &[NameRequest], remembered: &HashMap<String, String>) -> HashMap<String, String> {
+    assign_names_styled(requests, remembered, CounterStyle::Dash)
+}
+
+/// Assign every entry in one folder a unique name, with counters in `style`.
 ///
 /// `remembered` maps entry keys to the names they were given before. A remembered name is kept as long as it was
 /// derived from the same base name, so names never move to another entry while their holder exists. New entries
 /// take the plain name if it is free, otherwise the next counter after the highest one in use for that base.
-pub fn assign_names(requests: &[NameRequest], remembered: &HashMap<String, String>) -> HashMap<String, String> {
+pub fn assign_names_styled(requests: &[NameRequest], remembered: &HashMap<String, String>, style: CounterStyle) -> HashMap<String, String> {
     let mut assigned: HashMap<String, String> = HashMap::new();
     let mut taken: HashSet<String> = HashSet::new();
 
     for request in requests {
         if let Some(previous) = remembered.get(&request.key) {
-            let still_valid = derives_from(previous, &request.base, request.is_file);
+            let still_valid = derives_from(previous, &request.base, request.is_file, style);
             if still_valid && taken.insert(clash_key(previous)) {
                 assigned.insert(request.key.clone(), previous.clone());
             }
@@ -136,8 +151,9 @@ pub fn assign_names(requests: &[NameRequest], remembered: &HashMap<String, Strin
 
     for request in newcomers {
         let name = if taken.contains(&clash_key(&request.base)) {
-            let next_counter = highest_counter_in_use(&taken, &request.base, request.is_file) + 1;
-            with_counter(&request.base, next_counter, request.is_file)
+            let first = if style == CounterStyle::Parenthesised { 2 } else { 1 };
+            let next_counter = (highest_counter_in_use(&taken, &request.base, request.is_file, style) + 1).max(first);
+            with_counter_styled(&request.base, next_counter, request.is_file, style)
         } else {
             request.base.clone()
         };
@@ -149,41 +165,51 @@ pub fn assign_names(requests: &[NameRequest], remembered: &HashMap<String, Strin
 
 /// `IMG_0001.JPG` with counter 2 becomes `IMG_0001-2.JPG`; a folder `Anna` becomes `Anna-2`.
 pub fn with_counter(base: &str, counter: u32, is_file: bool) -> String {
+    with_counter_styled(base, counter, is_file, CounterStyle::Dash)
+}
+
+/// `base` with `counter` written in `style`, before the extension of a file.
+pub fn with_counter_styled(base: &str, counter: u32, is_file: bool, style: CounterStyle) -> String {
+    let counted = |stem: &str| match style {
+        CounterStyle::Dash => format!("{stem}-{counter}"),
+        CounterStyle::Parenthesised => format!("{stem} ({counter})"),
+    };
     match (is_file, extension_of(base)) {
-        (true, Some(extension)) => {
-            let stem = &base[..base.len() - extension.len() - 1];
-            format!("{stem}-{counter}.{extension}")
-        }
-        _ => format!("{base}-{counter}"),
+        (true, Some(extension)) => format!("{}.{extension}", counted(&base[..base.len() - extension.len() - 1])),
+        _ => counted(base),
     }
 }
 
 /// Whether `name` is `base` itself, or `base` with a counter.
-fn derives_from(name: &str, base: &str, is_file: bool) -> bool {
-    clash_key(name) == clash_key(base) || counter_of(name, base, is_file).is_some()
+fn derives_from(name: &str, base: &str, is_file: bool, style: CounterStyle) -> bool {
+    clash_key(name) == clash_key(base) || counter_of(name, base, is_file, style).is_some()
 }
 
 /// The counter in `name` if it is `base` with a counter.
-fn counter_of(name: &str, base: &str, is_file: bool) -> Option<u32> {
+fn counter_of(name: &str, base: &str, is_file: bool, style: CounterStyle) -> Option<u32> {
     let name_key = clash_key(name);
     let (stem, extension) = match (is_file, extension_of(base)) {
         (true, Some(extension)) => (&base[..base.len() - extension.len() - 1], Some(extension)),
         _ => (base, None),
     };
-    let prefix = format!("{}-", clash_key(stem));
-    let rest = name_key.strip_prefix(&prefix)?;
-    let digits = match extension {
+    let (opening, closing) = match style {
+        CounterStyle::Dash => ("-", ""),
+        CounterStyle::Parenthesised => (" (", ")"),
+    };
+    let rest = name_key.strip_prefix(&format!("{}{opening}", clash_key(stem)))?;
+    let rest = match extension {
         Some(extension) => rest.strip_suffix(&format!(".{}", clash_key(extension)))?,
         None => rest,
     };
+    let digits = rest.strip_suffix(closing)?;
     if digits.is_empty() || !digits.chars().all(|character| character.is_ascii_digit()) {
         return None;
     }
     digits.parse().ok()
 }
 
-fn highest_counter_in_use(taken: &HashSet<String>, base: &str, is_file: bool) -> u32 {
-    taken.iter().filter_map(|name| counter_of(name, base, is_file)).max().unwrap_or(0)
+fn highest_counter_in_use(taken: &HashSet<String>, base: &str, is_file: bool, style: CounterStyle) -> u32 {
+    taken.iter().filter_map(|name| counter_of(name, base, is_file, style)).max().unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -208,6 +234,16 @@ mod tests {
         assert_eq!(file_base_name(FileNaming::DateTime, "IMG_1234.JPG", capture(14, 32, 7)), "2024-03-15 14.32.07.JPG");
         assert_eq!(file_base_name(FileNaming::DateTime, "clip.mov", capture(9, 5, 0)), "2024-03-15 09.05.00.mov");
         assert_eq!(file_base_name(FileNaming::DateTime, "no-extension", capture(9, 5, 0)), "2024-03-15 09.05.00");
+    }
+
+    #[test]
+    fn parenthesised_counters_start_at_two_and_are_remembered() {
+        let requests = [request("a", "beach.jpg", 1), request("b", "beach.jpg", 2), request("c", "beach.jpg", 3)];
+        let names = assign_names_styled(&requests, &HashMap::new(), CounterStyle::Parenthesised);
+        assert_eq!((names["a"].as_str(), names["b"].as_str(), names["c"].as_str()), ("beach.jpg", "beach (2).jpg", "beach (3).jpg"));
+        let again = assign_names_styled(&requests[1..], &names, CounterStyle::Parenthesised);
+        assert_eq!(again["b"], "beach (2).jpg", "a remembered name stays");
+        assert_eq!(with_counter_styled("Anna", 2, false, CounterStyle::Parenthesised), "Anna (2)");
     }
 
     #[test]

@@ -31,7 +31,7 @@ this README is Immich Mount's own and describes Immich Mount.
 | Part | From | Licence |
 |---|---|---|
 | `crates/cimx/` | cimx | LGPL-3.0-only WITH LGPL-3.0-linking-exception ([LICENSE.md](LICENSE.md)) |
-| `LICENSE.md`, `LICENSES/`, `REUSE.toml`, `.ci/`, `.forgejo/` | cimx | LGPL-3.0-only WITH LGPL-3.0-linking-exception |
+| `LICENSE.md`, `LICENSES/`, `REUSE.toml`, `.leak-allow`, `.ci/`, `.forgejo/` | cimx | LGPL-3.0-only WITH LGPL-3.0-linking-exception |
 | Everything else, with the small changes cimx makes there (the tree's extension hook, the `layout.file` setting, the workspace's default members) | Immich Mount | MIT ([LICENSE](LICENSE)) |
 
 Upstream's licence, notices and credits are kept as they came. Per-file declarations are in [REUSE.toml](REUSE.toml).
@@ -69,8 +69,9 @@ How tags become the tree:
   the deepest folder whose tags they all carry. Pictures without any top folder's tag do not count for that. Inside
   the album folder are all its pictures; elsewhere in that top folder they do not show. An album whose pictures
   share no top folder shows nowhere.
-- A declared tag folder keeps its name; anything else of the same name in that folder gets a counter. Files are
-  named by their original names.
+- A declared tag folder keeps its name; anything else of the same name in that folder gets a counter in
+  parentheses, from 2 on (`beach (2).jpg`, `Trip (2)`), a form kept apart from numbers a name carries itself. Files
+  are named by their original names.
 - A declaration that gives one tag two meanings (two kinds, or a folder's tag and a level's value) is refused.
 
 ### Commands

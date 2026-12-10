@@ -7,7 +7,7 @@ SPDX-FileCopyrightText = "2026 Jakob Hviid"
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
-path = ["crates/cimx/**", "LICENSE.md", "LICENSES/**", "REUSE.toml", ".ci/**", ".forgejo/**"]
+path = ["crates/cimx/**", "LICENSE.md", "LICENSES/**", "REUSE.toml", ".leak-allow", ".ci/**", ".forgejo/**"]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Julian Y. Richard Corbet"
 SPDX-License-Identifier = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"

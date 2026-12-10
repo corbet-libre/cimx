@@ -455,7 +455,7 @@ mod tests {
         let extension = immich_mount_core::tree::ExtensionListing { folders: listing.folders.clone(), assets: Vec::new() };
         let names = immich_mount_core::tree::extension_names(&extension, &HashMap::from([("a:x".to_owned(), "2026".to_owned())]));
         assert_eq!(names["t:2026"], "2026");
-        assert_eq!(names["a:x"], "2026-1");
+        assert_eq!(names["a:x"], "2026 (2)");
     }
 
     #[test]

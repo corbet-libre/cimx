@@ -1,0 +1,11 @@
+.claude/skills/** date upstream Immich Mount text, kept as it came
+.github/workflows/release.yml mail upstream Immich Mount workflow, kept as it came
+.github/workflows/retry.yml date upstream Immich Mount workflow, kept as it came
+ARCHITECTURE.md date upstream Immich Mount text, kept as it came
+ROADMAP.md date upstream Immich Mount text, kept as it came
+SPEC.md date upstream Immich Mount text, kept as it came
+WORKFLOWS.md date upstream Immich Mount text, kept as it came
+crates/immich-api/src/memory.rs date upstream Immich Mount code, kept as it came
+crates/immich-mount-apple/Cargo.toml date upstream Immich Mount code, kept as it came
+crates/immich-mount-core/src/folder_uploads.rs date upstream Immich Mount code, kept as it came
+lab/immich-server/fixtures.sh date upstream Immich Mount script, kept as it came

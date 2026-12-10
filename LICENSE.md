@@ -6,7 +6,7 @@ This repository holds two works under two licences.
 in those files, is under the MIT licence in [LICENSE](LICENSE), with its copyright notice. Code it adapted from
 other projects keeps its notice in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
-**cimx's own parts** (`crates/cimx/`, this file, `LICENSES/`, `REUSE.toml`, `.ci/` and `.forgejo/`):
+**cimx's own parts** (`crates/cimx/`, this file, `LICENSES/`, `REUSE.toml`, `.leak-allow`, `.ci/` and `.forgejo/`):
 
 Copyright 2026 Julian Y. Richard Corbet.
 
