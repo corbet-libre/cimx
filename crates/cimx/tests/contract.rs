@@ -552,3 +552,206 @@ async fn a_rename_carries_everything_over_and_resumes_after_a_stop_at_any_step()
     assert_eq!(second_after.description.as_deref(), Some("Words to keep."));
     assert_eq!(second_after.visibility, Some(serde_json::json!("archive")), "the visibility carried");
 }
+
+/// The pictures not in the trash whose file name is `name`.
+async fn named(client: &Client, name: &str) -> Vec<String> {
+    read_library(client, false).await.unwrap().pictures.iter().filter(|(_, picture)| picture.asset.original_file_name == name).map(|(id, _)| id.clone()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn saving_over_a_picture_makes_a_new_version_that_carries_its_items_and_trashes_the_old_one() {
+    use immich_api::{AssetChanges, NewAlbum, NewSharedLink};
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let (top, device) = (format!("cxover{run}"), format!("cxoverdev{run}"));
+    let declaration = Declaration::parse(&format!("[kinds.device]\ntags = [\"{device}\"]\n[[folders]]\nname = \"{top}\"\nlevels = [\"device\"]\nduplicates = \"refuse\"\n")).unwrap();
+    let state = std::env::temp_dir().join(format!("cimx-contract-over-{run}"));
+    let drive = Drive::new(declaration.clone(), client.clone(), &state).unwrap();
+    let deep = vec![top_key(&declaration.folders[0]), tag_key(&device)];
+    let name = format!("over-{run}.png");
+    let modified = chrono::Utc::now();
+
+    assert_eq!(drive.store(&deep, &unique_png(&format!("{run}-v1")), &name, modified).await, Ok(Stored::Placed));
+    settle(&client).await;
+    let first = named(&client, &name).await.remove(0);
+    client.update_asset(&first, &AssetChanges { description: Some("Kept words.".into()), rating: Some(Some(3)), favorite: Some(true), ..AssetChanges::default() }).await.unwrap();
+    settle(&client).await;
+    let album = client.create_album(&NewAlbum { name: format!("cxoveralbum{run}"), asset_ids: vec![first.clone()], ..NewAlbum::default() }).await.unwrap();
+    let link = client.create_shared_link(&NewSharedLink::to_assets(std::slice::from_ref(&first))).await.unwrap();
+
+    // Saved again under the same name, new bytes: a new version (by the name the layout holds), in a folder that
+    // refuses duplicates.
+    drive.forget();
+    let _ = drive.list(&deep).await;
+    assert_eq!(drive.store(&deep, &unique_png(&format!("{run}-v2")), &name, modified).await, Ok(Stored::Placed));
+    settle(&client).await;
+    let versions = named(&client, &name).await;
+    assert_eq!(versions.len(), 1, "one picture of that name outside the trash: {versions:?}");
+    let second = versions[0].clone();
+    assert_ne!(second, first);
+    assert!(client.asset_details(&first).await.unwrap().is_trashed, "the old version is in the trash, not purged");
+    let carried = client.asset_details(&second).await.unwrap();
+    let exif = carried.exif.clone().unwrap_or_default();
+    assert_eq!((exif.description.as_deref(), exif.rating, carried.is_favorite), (Some("Kept words."), Some(3), true));
+    let tags = drive_tags(&client, &second).await;
+    assert!(tags.contains(&top) && tags.contains(&device), "the folder's tags: {tags:?}");
+    let albums = client.albums_where(&immich_api::AlbumFilter { containing_asset: Some(second.clone()), ..immich_api::AlbumFilter::default() }).await.unwrap();
+    assert!(albums.iter().any(|candidate| candidate.id == album.id), "the album carried");
+    assert!(client.shared_link(&link.id).await.unwrap().assets.iter().any(|asset| asset.id == second), "the share link carried");
+
+    // The same bytes saved again change nothing.
+    let same = std::env::temp_dir().join(format!("cimx-contract-same-{run}.png"));
+    client.download_original(&second, &same).await.unwrap();
+    assert_eq!(drive.store(&deep, &same, &name, modified).await, Ok(Stored::Placed));
+    assert_eq!(named(&client, &name).await, std::slice::from_ref(&second));
+
+    // The mount names the picture it showed (a shown name may differ from the file name): the new version keeps the
+    // picture's own file name.
+    drive.replacing(&deep, "shown_b.png", &second);
+    assert_eq!(drive.store(&deep, &unique_png(&format!("{run}-v3")), "shown_b.png", modified).await, Ok(Stored::Placed));
+    settle(&client).await;
+    let third = named(&client, &name).await;
+    assert_eq!(third.len(), 1);
+    assert_ne!(third[0], second);
+    assert!(named(&client, "shown_b.png").await.is_empty());
+    assert!(client.asset_details(&second).await.unwrap().is_trashed);
+
+    client.delete_shared_link(&link.id).await.unwrap();
+    client.delete_album(&album.id).await.unwrap();
+    for tag in client.tags().await.unwrap().into_iter().filter(|tag| [&top, &device].contains(&&tag.value)) {
+        client.delete_tag(&tag.id).await.unwrap();
+    }
+}
+
+async fn drive_tags(client: &Client, id: &str) -> Vec<String> {
+    client.asset_details(id).await.unwrap().tags.iter().map(|tag| tag.value.clone()).collect()
+}
+
+/// Make a second account on the disposable server; its id.
+async fn second_account(client: &Client, run: &str) -> String {
+    let body = serde_json::json!({"email": format!("other{run}@example.org"), "password": "cimxtestother", "name": format!("Other {run}")});
+    client.raw_json("POST", &["admin", "users"], &[], Some(&body)).await.unwrap()["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_rename_is_refused_where_other_accounts_may_hold_marks_and_the_drive_renames_through_the_helper() {
+    use immich_api::NewAlbum;
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let other = second_account(&client, &run).await;
+    let picture = upload(&client, &run, "shared").await;
+    settle(&client).await;
+    let album = client.create_album(&NewAlbum { name: format!("cxshare{run}"), asset_ids: vec![picture.clone()], ..NewAlbum::default() }).await.unwrap();
+    let name = format!("shared_{run}.png");
+    assert_eq!(cimx::rename::preflight(&client, &picture, &name).await.unwrap(), Ok(()), "nobody else can see it yet");
+
+    // A member of its album may hold favourites, comments or likes on it.
+    let members = serde_json::json!({"albumUsers": [{"userId": other, "role": "editor"}]});
+    client.raw_json("PUT", &["albums", &album.id, "users"], &[], Some(&members)).await.unwrap();
+    let refusal = cimx::rename::preflight(&client, &picture, &name).await.unwrap().unwrap_err();
+    assert!(refusal.0.contains("shared"), "{refusal}");
+    client.raw_json("DELETE", &["albums", &album.id, "user", &other], &[], None).await.unwrap();
+    assert_eq!(cimx::rename::preflight(&client, &picture, &name).await.unwrap(), Ok(()));
+
+    // A partner sees the whole library.
+    let partner = serde_json::json!({"sharedWithId": other});
+    if client.raw_json("POST", &["partners"], &[], Some(&partner)).await.is_err() {
+        client.raw_json("POST", &["partners", &other], &[], None).await.unwrap();
+    }
+    let refusal = cimx::rename::preflight(&client, &picture, &name).await.unwrap().unwrap_err();
+    assert!(refusal.0.contains("partner"), "{refusal}");
+    client.raw_json("DELETE", &["partners", &other], &[], None).await.unwrap();
+
+    // Through the drive: without a helper a rename is refused; with one, the preflight's refusal reaches the program,
+    // and an accepted rename is done by the helper.
+    let top = format!("cxren{run}");
+    let file = std::env::temp_dir().join(format!("cimx-contract-renames-{run}.toml"));
+    std::fs::write(&file, format!("[[folders]]\nname = \"{top}\"\n")).unwrap();
+    let declaration = Declaration::read(&file).unwrap();
+    let drive_state = std::env::temp_dir().join(format!("cimx-contract-renames-drive-{run}"));
+    let without = cimx::drive::extension(&file, client.clone(), &drive_state, None).unwrap();
+    assert!(matches!(without.rename_file(&[], &picture, &name).await, Err(StoreError::Refused(_))));
+    let helper_state = std::env::temp_dir().join(format!("cimx-contract-renames-helper-{run}"));
+    std::fs::create_dir_all(&helper_state).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(60), None, Some(helper_state.clone())));
+    let with = cimx::drive::extension(&file, client.clone(), &drive_state, Some(format!("http://{address}"))).unwrap();
+    assert!(matches!(with.rename_file(&[], &picture, "another type.jpg").await, Err(StoreError::Refused(reason)) if reason.contains("file type")));
+    with.rename_file(&[], &picture, &name).await.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let renamed = loop {
+        let found = named(&client, &name).await;
+        if !found.is_empty() && cimx::rename::unfinished(&helper_state).is_empty() {
+            break found[0].clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "not renamed within three minutes");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    };
+    assert!(matches!(client.asset_details(&picture).await, Err(immich_api::ApiError::NotFound)), "the old picture is gone for good");
+    let albums = client.albums_where(&immich_api::AlbumFilter { containing_asset: Some(renamed.clone()), ..immich_api::AlbumFilter::default() }).await.unwrap();
+    assert!(albums.iter().any(|candidate| candidate.id == album.id), "its album carried");
+    helper.abort();
+
+    client.delete_album(&album.id).await.unwrap();
+    client.raw_json("DELETE", &["admin", "users", &other], &[], Some(&serde_json::json!({"force": true}))).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn the_helper_gives_machine_named_files_their_composed_names_and_never_renames_a_persons_name() {
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    let (url, _calls) = fake_model().await;
+    let declaration = Declaration::parse(&format!(
+        "[[folders]]\nname = \"cxn{run}\"\n[describe]\nendpoints = [\"local\"]\nlocal = {{ url = \"{url}\", model = \"fake\" }}\n"
+    ))
+    .unwrap();
+    let (machine_name, persons_name) = (format!("IMG_{millis}.png"), "lake cabin.png".to_owned());
+    let mut ids = Vec::new();
+    for (index, file_name) in [&machine_name, &persons_name].into_iter().enumerate() {
+        let file = unique_png(&format!("{run}-names-{index}"));
+        match client.upload_asset(&file, file_name, chrono::Utc::now(), chrono::Utc::now()).await.unwrap() {
+            UploadOutcome::Created(id) => ids.push(id),
+            other => panic!("{other:?}"),
+        }
+    }
+    let state = std::env::temp_dir().join(format!("cimx-contract-names-{run}"));
+    std::fs::create_dir_all(&state).unwrap();
+    let endpoints = cimx::describe::Endpoints { order: declaration.describe.endpoints.clone(), local: declaration.describe.local.clone(), workers: None };
+    let describer = std::sync::Arc::new(cimx::keep::Describer { state: state.clone(), endpoints });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(60), Some(describer), Some(state.clone())));
+    let wake = || async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(b"POST / HTTP/1.1\r\nHost: keeper\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+    };
+    // Woken until the machine-named picture is renamed to its composed name (the fake model's keywords: mountains,
+    // lake), as the rename's journal records it.
+    let journal_path = state.join("renames").join(format!("{}.json", ids[0]));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let renamed = loop {
+        wake().await;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let journal: Option<serde_json::Value> = std::fs::read(&journal_path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        if let Some(journal) = journal.filter(|journal| journal["step"] == "done") {
+            assert!(journal["new_name"].as_str().unwrap().starts_with("mountains_lake"), "{journal}");
+            break journal["new_id"].as_str().unwrap().to_owned();
+        }
+        assert!(std::time::Instant::now() < deadline, "no machine name applied within three minutes");
+    };
+    assert!(client.asset_details(&renamed).await.unwrap().original_file_name.starts_with("mountains_lake"));
+    assert!(matches!(client.asset_details(&ids[0]).await, Err(immich_api::ApiError::NotFound)), "renamed for real");
+    assert_ne!(renamed, ids[0]);
+    assert!(cimx::describe::described(&state).contains(&renamed), "the describing record follows the new id");
+    assert_eq!(client.asset_details(&ids[1]).await.unwrap().original_file_name, persons_name, "a person's name stays");
+    helper.abort();
+}
