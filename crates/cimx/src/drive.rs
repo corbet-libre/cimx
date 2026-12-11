@@ -384,6 +384,11 @@ impl Inner {
             let tag_ids = self.tag_ids(std::slice::from_ref(tag)).await.map_err(fail)?;
             self.client.tag_assets_with(&tag_ids, &ids.iter().cloned().collect::<Vec<_>>()).await.map_err(fail)?;
         }
+        // The Gallery writes each changed picture's sidecar and reads it back: a second change to the same picture before
+        // that ran can be undone by it, so a move (tag on, tag off) waits between its two halves.
+        if !plan.tag.is_empty() && !plan.untag.is_empty() {
+            crate::gallery::wait_for_metadata(&self.client, METADATA_WAIT).await;
+        }
         for (tag, ids) in &plan.untag {
             let tag_ids = self.tag_ids(std::slice::from_ref(tag)).await.map_err(fail)?;
             self.client.untag_assets(&tag_ids[0], &ids.iter().cloned().collect::<Vec<_>>()).await.map_err(fail)?;
