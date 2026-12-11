@@ -100,7 +100,7 @@ enum Command {
         /// Without a socket from systemd: the address to listen on.
         #[arg(long)]
         listen: Option<String>,
-        /// Seconds without a request after which the helper ends.
+        /// Seconds without a request after which the helper ends; 0: it never ends (a long-running service).
         #[arg(long, default_value_t = 60)]
         idle: u64,
         /// With --serve: after each keeper pass, describe the waiting pictures under the daily meter, with this state

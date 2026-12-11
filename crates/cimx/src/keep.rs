@@ -434,7 +434,8 @@ pub async fn serve(listener: tokio::net::TcpListener, client: immich_api::Client
         }
         let busy = running.as_ref().is_some_and(|task| !task.is_finished());
         // While a pass runs, look again soon, so a request that came during it gets its pass.
-        let wait = if busy { std::time::Duration::from_secs(1) } else { idle };
+        // `idle` zero: never end (a long-running service, where nothing starts it on demand).
+        let wait = if busy { std::time::Duration::from_secs(1) } else if idle.is_zero() { std::time::Duration::from_secs(3600) } else { idle };
         match tokio::time::timeout(wait, listener.accept()).await {
             Ok(Ok((mut stream, _))) => {
                 wanted.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -456,7 +457,7 @@ pub async fn serve(listener: tokio::net::TcpListener, client: immich_api::Client
                 });
             }
             Ok(Err(error)) => log::warn!("keeper: accept failed: {error}"),
-            Err(_) if busy || wanted.load(std::sync::atomic::Ordering::SeqCst) => {}
+            Err(_) if busy || idle.is_zero() || wanted.load(std::sync::atomic::Ordering::SeqCst) => {}
             Err(_) => return,
         }
     }

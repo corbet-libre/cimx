@@ -140,7 +140,7 @@ ours = false                        # received: no metadata rule applies, the cl
 
 `cimx keep` runs one pass and prints what it did and what is left. `cimx keep --serve` is the helper next to the
 Gallery: started by systemd on its socket (or `--listen ADDR`), it answers every HTTP request with `202` at once and
-runs a pass (requests during a pass make one more after it), and ends after `--idle` seconds (60) without one.
+runs a pass (requests during a pass make one more after it), and ends after `--idle` seconds (60) without one; `--idle 0` keeps it running, for a place that cannot start it on demand.
 With `--describe DIR` (the describing state folder, the hosted model's credential in the environment) each keeper
 pass is followed by a describing pass: when the day's meter has room, every waiting picture, newest first, the
 classifier first for what the free steps do not settle, until the day's ceiling; a picture whose preview the Gallery
