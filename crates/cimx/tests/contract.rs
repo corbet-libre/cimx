@@ -581,10 +581,11 @@ async fn saving_over_a_picture_makes_a_new_version_that_carries_its_items_and_tr
     let link = client.create_shared_link(&NewSharedLink::to_assets(std::slice::from_ref(&first))).await.unwrap();
 
     // Saved again under the same name, new bytes: a new version (by the name the layout holds), in a folder that
-    // refuses duplicates.
+    // refuses duplicates. The album is placed in the device folder, so the picture shows inside the album's folder.
+    let in_album = [deep.clone(), vec![format!("a:{}", album.id)]].concat();
     drive.forget();
-    let _ = drive.list(&deep).await;
-    assert_eq!(drive.store(&deep, &unique_png(&format!("{run}-v2")), &name, modified).await, Ok(Stored::Placed));
+    let _ = drive.list(&in_album).await;
+    assert_eq!(drive.store(&in_album, &unique_png(&format!("{run}-v2")), &name, modified).await, Ok(Stored::Placed));
     settle(&client).await;
     let versions = named(&client, &name).await;
     assert_eq!(versions.len(), 1, "one picture of that name outside the trash: {versions:?}");
@@ -603,7 +604,9 @@ async fn saving_over_a_picture_makes_a_new_version_that_carries_its_items_and_tr
     // The same bytes saved again change nothing.
     let same = std::env::temp_dir().join(format!("cimx-contract-same-{run}.png"));
     client.download_original(&second, &same).await.unwrap();
-    assert_eq!(drive.store(&deep, &same, &name, modified).await, Ok(Stored::Placed));
+    drive.forget();
+    let _ = drive.list(&in_album).await;
+    assert_eq!(drive.store(&in_album, &same, &name, modified).await, Ok(Stored::Placed));
     assert_eq!(named(&client, &name).await, std::slice::from_ref(&second));
 
     // The mount names the picture it showed (a shown name may differ from the file name): the new version keeps the
