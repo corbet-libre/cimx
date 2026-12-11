@@ -113,7 +113,8 @@ pub fn parts_of(answer: &Answer, facts: &Facts, people_named: &[String], rules: 
                 Value::Array(items) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ").to_lowercase(),
                 _ => return None,
             };
-            (!text.is_empty()).then(|| (name.clone(), text))
+            // A field the model answered "none" is not known.
+            (!text.is_empty() && text != "none").then(|| (name.clone(), text))
         })
         .collect();
     if let Some(city) = facts.place.first().map(|city| city_part(city, rules)).filter(|city| !city.is_empty()) {
@@ -131,7 +132,9 @@ pub fn parts_of(answer: &Answer, facts: &Facts, people_named: &[String], rules: 
 pub fn compose(parts: &BTreeMap<String, String>, slots: &[Vec<String>], rules: &NameRules) -> Option<String> {
     let mut words: Vec<String> = Vec::new();
     for slot in slots {
-        let Some(text) = slot.iter().find_map(|part| parts.get(part).filter(|text| !text.is_empty())) else { continue };
+        // The first part of the slot that has a word left once the dropped words are out; else the next part.
+        let usable = |text: &&String| text.split_whitespace().any(|word| !rules.drop.contains(&word.to_lowercase()));
+        let Some(text) = slot.iter().find_map(|part| parts.get(part).filter(usable)) else { continue };
         for word in text.split_whitespace() {
             let word = word.to_lowercase();
             let word = if rules.hyphenated.contains(&word) { word } else { word.replace('-', "_") };
@@ -590,6 +593,7 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             }
         }
         item.seconds = started.elapsed().as_secs_f64();
+        item.neurons = record.neurons;
         item.description = record.answer.as_ref().map(|answer| render(&profile.description, answer));
         item.parts = record.parts.clone();
         item.name = record.name.clone();
@@ -777,6 +781,9 @@ mod tests {
         let chat: BTreeMap<String, String> = [("source".to_owned(), "WhatsApp".to_owned()), ("partner".to_owned(), "Anna".to_owned())].into_iter().collect();
         assert_eq!(compose(&chat, &[vec!["source".into()], vec!["partner".into()]], &rules).as_deref(), Some("whatsapp_anna"));
         assert_eq!(compose(&BTreeMap::new(), &photos, &rules), None);
+        let vague: BTreeMap<String, String> =
+            [("setting", "indoor"), ("event", "unknown"), ("subject", "food can")].into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect();
+        assert_eq!(compose(&vague, &photos, &rules).as_deref(), Some("food_can"), "a part with only dropped words falls through to the next");
     }
 
     #[test]
