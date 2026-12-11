@@ -244,6 +244,33 @@ levels it can read. Below the threshold the picture is never guessed: it is not 
 `cimx hunt --state DIR` lists it as `needs-classifier` with its best category and the probability in percent.
 `--ids FILE` takes exactly the pictures a file lists (one id a line), in that order, for a sample chosen beforehand.
 
+### Renaming a picture for real
+
+The Gallery cannot change a stored file name, so `cimx name <id> <new name> --state DIR --apply` deletes the picture
+for good and uploads it again under the new name, with everything attached carried over: tags, albums and album
+covers, individual share links (same key and slug), description, rating, date taken and time zone, place,
+favourite, visibility, live photo link, edits and adjustments, key-value metadata, the stack and its lead, memories,
+the duplicate group, faces and who they are, people's cover faces, and "keep" decisions of the clean-up queues. The
+original is held on disk (checksum checked) until a record of the new picture compares equal to the old one's. Each
+step is journalled, so a rename stopped anywhere resumes where it stopped (an upload refused because the old picture
+still exists deletes it first; a deleted picture whose upload failed is uploaded from the held file). A rename is
+refused when something would be lost: a change of file type, the trash, an external library, another account's
+picture, a video's faces (hand-edited sightings cannot be recreated), a library shared with a partner, an album with
+other members or with comments or likes on the picture, a shared space, and an archived or hidden picture while any
+memory exists (the Gallery lists a memory's pictures from the timeline only). Without `--apply` it says whether the
+picture may be renamed and prints what would be carried.
+
+The helper (`cimx keep --serve --renames DIR`) takes `POST /rename` with `{"id": ..., "name": ...}`: it answers the
+preflight at once (`202`, or `409` with the reason) and renames after it, one rename at a time, resuming unfinished
+ones on every wake. The drive sends a new file name there (setting `layout.renamer`, `http://host:port/`); without a
+helper, or while it cannot be reached, a rename is refused (`EPERM`), so nothing is left half done.
+
+`cimx names --files --state DIR [--apply]` gives described pictures their composed names as file names, for real, but
+only where no person named the file: a name made of machine words (`img`, `camphoto`, `screenshot`, declared in
+`[describe.names] machine_words`), digits, UUIDs and hexadecimal runs, or a name this machinery composed earlier. The
+members of a stack share the lead's name with a number (`lake_mountains_1.jpg`, `lake_mountains_2.jpg`). With
+`--renames` on the same state folder as `--describe`, the helper does this after each describing pass.
+
 ### Commands
 
 ```sh
@@ -255,6 +282,8 @@ cimx keep -d layout.toml --serve --describe DIR   # the helper; each keeper pass
 cimx stack -d layout.toml [--apply]     # the stacks the rules would make (dry run), or make them
 cimx describe -d layout.toml --state DIR [--limit N] [--spread | --ids FILE] [--preview | --apply]   # plan, preview, or describe
 cimx names -d layout.toml --state DIR [--apply]                   # names composed again from stored parts
+cimx names -d layout.toml --state DIR --files [--apply]           # machine-named files renamed to their names
+cimx name -d layout.toml <asset id> <new name> --state DIR [--apply]   # rename one picture for real
 cimx hunt -d layout.toml [--state DIR]  # pictures and albums the tree cannot place, and albums other users own
 cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands for
 cimx where -d layout.toml <asset id>    # every path a picture shows at
