@@ -1,7 +1,10 @@
 //! The keeper: tags the library so the tree can place it. It only adds tags, never removes one and never deletes.
 //!
-//! - A picture without any top folder's tag that is in a placed album gets that album's place tags (a stray picture
-//!   added to an album in the app).
+//! - A picture without any top folder's tag that is in a declared source album (a phone's system album) gets what that
+//!   album signals: a category and level values (the phone's camera roll: photos; its screenshots: screenshots and the
+//!   phone as device; a messenger's album: what came by it), or, for a received picture without a category, nothing:
+//!   the classifier decides, whatever its metadata says.
+//! - Otherwise, a picture in a placed album gets that album's place tags (a stray picture added to an album in the app).
 //! - Otherwise, the first declared rule that matches it gives it its first tags (camera pictures, screenshots by name);
 //!   failing that, a category the describing step's free classifying rules settle, when it is a top folder, is its tag.
 //! - In a top folder declared `complete`, a picture missing a level's value gets it where the kind says how to read it
@@ -33,12 +36,22 @@ pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
     for (id, picture) in &library.pictures {
         let mut tags = picture.tags.clone();
         if !tags.iter().any(|tag| top.contains(&tag.as_str())) {
+            // Where it came from first: the first declared source album it is in that says anything.
+            let source = declaration.source_albums.iter().find(|source| {
+                (source.category.is_some() || source.ours == Some(false))
+                    && library.albums.iter().any(|album| album.name == source.album && album.asset_ids.contains(id))
+            });
             let in_album = library.albums.iter().filter(|album| album.asset_ids.contains(id)).find_map(|album| {
                 album_places.iter().find(|(album_id, _)| *album_id == album.id).map(|(_, tags)| tags.clone())
             });
-            match in_album {
-                Some(place) => tags.extend(place),
-                None => {
+            match (source, in_album) {
+                (Some(source), _) => {
+                    // A received picture without a category is left to the classifier: no metadata rule applies.
+                    tags.extend(source.category.iter().cloned());
+                    tags.extend(source.tags.iter().cloned());
+                }
+                (None, Some(place)) => tags.extend(place),
+                (None, None) => {
                     if let Some(rule) = declaration.rules.iter().find(|rule| matches(rule, picture)) {
                         tags.extend(rule.tags.iter().cloned());
                     } else if let Some(category) =
@@ -225,6 +238,86 @@ camera = true
         let after = build(&declaration, &plan.applied(&library));
         assert_eq!(after.paths_of("photo"), [vec!["f:photos".to_owned(), "t:2026".to_owned()]]);
         assert!(after.findings.is_empty(), "a skip tree is never incomplete: {:?}", after.findings);
+    }
+
+    const SOURCES: &str = r#"
+[kinds.device]
+tags = ["phone"]
+[kinds.year]
+tags = ["2026"]
+derive = "year"
+[kinds.month]
+tags = ["03"]
+derive = "month"
+[[folders]]
+name = "photos"
+levels = ["year"]
+complete = true
+[[folders]]
+name = "screenshots"
+levels = ["device", "year", "month"]
+complete = true
+# A placeholder for the tree of received chat pictures, for this test only: its name and levels are not decided.
+[[folders]]
+name = "chats"
+[[rules]]
+tags = ["photos"]
+camera = true
+[[source_albums]]
+album = "WhatsApp"
+category = "chats"
+ours = false
+[[source_albums]]
+album = "Captured by Me"
+category = "photos"
+[[source_albums]]
+album = "Screenshots"
+category = "screenshots"
+tags = ["phone"]
+[[source_albums]]
+album = "Recently Saved"
+ours = false
+[[source_albums]]
+album = "Recents"
+"#;
+
+    fn system_album(name: &str, members: &[&str]) -> AlbumInfo {
+        AlbumInfo { id: name.to_lowercase(), name: name.into(), created_at: Utc::now(), foreign_owner: None, asset_ids: members.iter().map(|id| id.to_string()).collect() }
+    }
+
+    #[test]
+    fn source_albums_say_where_a_picture_came_from_before_its_metadata_does() {
+        let declaration = Declaration::parse(SOURCES).unwrap();
+        let everyone = ["chat", "ours", "shot", "saved", "plain"];
+        let library = Library {
+            pictures: [
+                picture("chat", "IMG_1.jpg", Some("Some Camera"), &[]),
+                picture("ours", "camphoto_123.jpg", None, &[]),
+                picture("shot", "IMG_2.PNG", None, &[]),
+                picture("saved", "IMG_3.JPG", Some("Some Camera"), &[]),
+                picture("plain", "IMG_4.JPG", Some("Some Camera"), &[]),
+            ]
+            .into_iter()
+            .collect(),
+            albums: vec![
+                system_album("WhatsApp", &["chat"]),
+                system_album("Captured by Me", &["ours"]),
+                system_album("Screenshots", &["shot"]),
+                system_album("Recently Saved", &["saved"]),
+                system_album("Recents", &everyone),
+            ],
+            ..Library::default()
+        };
+        let plan = plan(&declaration, &library);
+        assert_eq!(tags_given(&plan, "chat"), ["chats"], "received, though it has camera data");
+        assert_eq!(tags_given(&plan, "ours"), ["2026", "photos"], "ours, though it has none");
+        assert_eq!(tags_given(&plan, "shot"), ["03", "2026", "phone", "screenshots"]);
+        assert!(tags_given(&plan, "saved").is_empty(), "saved, not ours: left to the classifier, not to the camera rule");
+        assert_eq!(tags_given(&plan, "plain"), ["2026", "photos"], "in no signalling album: the camera rule");
+        let after = build(&declaration, &plan.applied(&library));
+        assert!(after.listings.values().all(|listing| listing.folders.iter().all(|folder| !folder.key.starts_with("a:"))), "source albums are never folders");
+        assert!(after.findings.iter().all(|finding| !matches!(finding, Finding::AlbumUnplaced { .. } | Finding::AlbumStretches { .. })), "nor findings");
+        assert_eq!(after.paths_of("shot"), [vec!["f:screenshots".to_owned(), "t:phone".to_owned(), "t:2026".to_owned(), "t:03".to_owned()]]);
     }
 
     #[tokio::test]

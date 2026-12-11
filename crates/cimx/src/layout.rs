@@ -137,7 +137,7 @@ pub fn build(declaration: &Declaration, library: &Library) -> Layout {
         skeleton(declaration, folder, None, base.clone(), &mut layout.listings);
 
         let mut in_albums: HashSet<&str> = HashSet::new();
-        for album in &library.albums {
+        for album in library.albums.iter().filter(|album| !is_source(declaration, album)) {
             let counting: Vec<&Picture> = album.asset_ids.iter().filter_map(|id| library.pictures.get(id)).filter(|picture| has_top_tag(picture)).collect();
             if counting.is_empty() || !counting.iter().all(|picture| picture.tags.contains(folder.tag())) {
                 continue;
@@ -205,7 +205,7 @@ pub fn build(declaration: &Declaration, library: &Library) -> Layout {
         }
     }
 
-    for album in &library.albums {
+    for album in library.albums.iter().filter(|album| !is_source(declaration, album)) {
         if let Some(owner) = &album.foreign_owner {
             layout.findings.push(Finding::AlbumShared { album_id: album.id.clone(), name: album.name.clone(), owner: owner.clone() });
         }
@@ -252,6 +252,11 @@ pub fn build(declaration: &Declaration, library: &Library) -> Layout {
     }
     layout.findings.sort();
     layout
+}
+
+/// Whether an album is one of the declared source albums: never a folder, never a finding.
+pub fn is_source(declaration: &Declaration, album: &AlbumInfo) -> bool {
+    declaration.source_albums.iter().any(|source| source.album == album.name)
 }
 
 /// The declared folders below `path`, whose deepest tag is of level `after`: every value of the next level (with

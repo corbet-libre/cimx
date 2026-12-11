@@ -34,6 +34,10 @@ pub struct Declaration {
     /// Rules that give a picture without any top folder's tag its first tags; the first that matches applies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
+    /// Albums that say where a picture came from (a phone's system albums): never shown as album folders, never
+    /// listed by the hunt, and read first by the keeper. Names match exactly, case included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_albums: Vec<SourceAlbum>,
     /// How pictures are described.
     #[serde(default)]
     pub describe: Describe,
@@ -238,6 +242,24 @@ impl Describe {
     pub fn profile(&self, category: &str) -> Profile {
         self.profiles.get(category).or_else(|| self.profiles.get("default")).cloned().unwrap_or_default()
     }
+}
+
+/// An album that signals where its pictures came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceAlbum {
+    /// The album's name, exactly.
+    pub album: String,
+    /// The top folder's tag its pictures get (`photos` for the phone's own camera), if it says one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Level values its pictures get as well (the device of the phone's screenshots).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// `false`: its pictures were received, not made by us, whatever their metadata says; without a category, the
+    /// free rules then stop and the classifier decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ours: Option<bool>,
 }
 
 /// A rule for pictures without any top folder's tag: every condition given must hold.
@@ -450,6 +472,15 @@ impl Declaration {
         }
         let declared = self.tags();
         let top: Vec<&str> = self.folders.iter().map(TopFolder::tag).collect();
+        for source in &self.source_albums {
+            let bad = |problem: String| DeclarationError::BadDescribe(format!("source album `{}`: {problem}", source.album));
+            if let Some(category) = source.category.as_deref().filter(|category| !top.contains(category)) {
+                return Err(bad(format!("`{category}` is no top folder's tag")));
+            }
+            if let Some(tag) = source.tags.iter().find(|tag| !declared.contains(tag)) {
+                return Err(bad(format!("`{tag}` is not a declared tag")));
+            }
+        }
         for (name, profile) in &self.describe.profiles {
             let bad = |problem: String| DeclarationError::BadDescribe(format!("the profile `{name}`: {problem}"));
             let fields = profile.fields.clone().unwrap_or_default();

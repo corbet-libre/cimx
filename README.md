@@ -89,6 +89,10 @@ How tags become the tree:
 
 `cimx keep` reads the whole library and adds tags (never removes one, never deletes):
 
+- a picture in a declared source album (a phone's system album: its camera roll, its screenshots, a messenger's
+  album) gets what that album signals, first and whatever the file's metadata says: a category (a top folder's tag)
+  and level values, or, for a received picture without a category (`ours = false`), nothing: the classifier decides.
+  Source albums are never shown as album folders and never listed by the hunt;
 - a picture without any top folder's tag that is in a placed album gets that album's place tags (a picture added to an
   album in the app);
 - otherwise the first matching `[[rules]]` entry gives it its first tags, and failing that a category the free
@@ -119,6 +123,19 @@ name = "screenshot"                 # the original file name contains it
 [[rules]]
 tags = ["photos"]
 camera = true                       # its metadata names a camera
+
+[[source_albums]]
+album = "Captured by Me"            # the album's name, exactly
+category = "photos"
+
+[[source_albums]]
+album = "Screenshots"
+category = "screenshots"
+tags = ["phone"]                    # the device, a level value
+
+[[source_albums]]
+album = "Recently Saved"
+ours = false                        # received: no metadata rule applies, the classifier decides
 ```
 
 `cimx keep` runs one pass and prints what it did and what is left. `cimx keep --serve` is the helper next to the
