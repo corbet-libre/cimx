@@ -271,6 +271,31 @@ only where no person named the file: a name made of machine words (`img`, `camph
 members of a stack share the lead's name with a number (`lake_mountains_1.jpg`, `lake_mountains_2.jpg`). With
 `--renames` on the same state folder as `--describe`, the helper does this after each describing pass.
 
+### Themes: values proposed by machine, adopted by a person
+
+A level whose values nobody has listed yet (the themes of `photos`, the fields of `inspirations`) is declared as
+proposed by machine:
+
+```toml
+[[themes]]
+folder = "photos"
+kind = "theme"
+max = 12        # at most this many values (default 12)
+least = 0.02    # each held by at least this share of the folder's described pictures (default 0.02, at least two)
+```
+
+`cimx themes --state DIR` makes a proposal from the words the describing step kept for each picture of the folder
+(its keywords, and its setting and subject parts), without a model call: the word held by the most pictures becomes
+the first value, its pictures are set aside, the word held by the most of the rest the next, and so on. Words that
+are tags already, dropped words and digits are left out. The proposal (values, how many pictures each, a few examples,
+and the value each picture would get) is kept in `DIR/themes/<folder>.<kind>.json` and printed with the declaration
+lines that would adopt it. Nothing is tagged by a proposal.
+
+A value is adopted when a person writes it into the kind's `tags` in the declaration. From then on, `cimx themes
+--state DIR --apply` (and the helper after each describing pass) gives each adopted value to the folder's pictures
+that carry no value of that kind: the value the proposal gave the picture, if it is adopted, else the first adopted
+value whose word the picture's description names. A value that is only proposed is never given.
+
 ### Commands
 
 ```sh
@@ -284,6 +309,7 @@ cimx describe -d layout.toml --state DIR [--limit N] [--spread | --ids FILE] [--
 cimx names -d layout.toml --state DIR [--apply]                   # names composed again from stored parts
 cimx names -d layout.toml --state DIR --files [--apply]           # machine-named files renamed to their names
 cimx name -d layout.toml <asset id> <new name> --state DIR [--apply]   # rename one picture for real
+cimx themes -d layout.toml --state DIR [--apply]  # propose theme values; with --apply give the adopted ones
 cimx hunt -d layout.toml [--state DIR]  # pictures and albums the tree cannot place, and albums other users own
 cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands for
 cimx where -d layout.toml <asset id>    # every path a picture shows at

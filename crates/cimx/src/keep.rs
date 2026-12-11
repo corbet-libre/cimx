@@ -509,6 +509,20 @@ pub async fn serve(
                             Err(error) => log::warn!("names: {error}"),
                         }
                     }
+                    // Adopted theme values (declared by a person) given to the pictures described since.
+                    if declaration.themes.iter().any(|themes| declaration.kinds.get(&themes.kind).is_some_and(|kind| !kind.tags.is_empty())) {
+                        match crate::gallery::read_library(&client, false).await {
+                            Ok(library) => {
+                                for themes in &declaration.themes {
+                                    match crate::themes::adopt(&client, &declaration, &library, &describer.state, themes, true).await {
+                                        Ok(adopted) => log::info!("themes: {} pictures of {} given a {}", adopted.tag.values().map(BTreeSet::len).sum::<usize>(), themes.folder, themes.kind),
+                                        Err(error) => log::warn!("themes of {}: {error}", themes.folder),
+                                    }
+                                }
+                            }
+                            Err(error) => log::warn!("themes: {error}"),
+                        }
+                    }
                     // The state for the reporter, as the pass left it.
                     let status = crate::status::describing(&describer.state, f64::from(declaration.describe.neurons_per_day), renames.as_deref());
                     if let Err(error) = crate::status::write_prometheus(&describer.state, &status) {

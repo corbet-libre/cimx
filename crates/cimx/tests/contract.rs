@@ -792,3 +792,50 @@ async fn the_library_last_read_is_kept_for_a_restart_while_the_server_cannot_be_
         client.delete_tag(&tag.id).await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn themes_are_proposed_from_the_described_words_and_only_declared_values_are_given() {
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let (top, theme) = (format!("cxthemes{run}"), format!("glacier{}", run.chars().filter(char::is_ascii_alphabetic).collect::<String>()));
+    let folder_tag = client.upsert_tags(std::slice::from_ref(&top)).await.unwrap().remove(0);
+    let mut ids = Vec::new();
+    for index in 0..3 {
+        ids.push(upload(&client, &run, &format!("theme{index}")).await);
+    }
+    settle(&client).await;
+    client.tag_assets_with(std::slice::from_ref(&folder_tag.id), &ids).await.unwrap();
+    // Records as the describing step keeps them: two pictures name the theme's word, one does not.
+    for (index, id) in ids.iter().enumerate() {
+        let keywords = if index < 2 { serde_json::json!([theme.clone(), "ice"]) } else { serde_json::json!(["kitchen"]) };
+        let record = serde_json::json!({
+            "v": 1, "prompt": "p1", "model": "test", "category": top, "category_found": null, "text_only": false, "facts": "",
+            "answer": {"caption": "A test.", "keywords": keywords}, "parts": {}, "name": null, "wrote": null, "from": null,
+            "status": "ok", "attempts": 1, "neurons": 0.0, "at": ""
+        });
+        client.set_asset_metadata(id, &[(cimx::describe::METADATA_KEY.to_owned(), record)]).await.unwrap();
+    }
+    settle(&client).await;
+    let state = std::env::temp_dir().join(format!("cimx-contract-themes-{run}"));
+    let proposed = Declaration::parse(&format!("[kinds.theme]\ntags = []\n[[folders]]\nname = \"{top}\"\nlevels = [\"theme\"]\ngaps = \"skip\"\n[[themes]]\nfolder = \"{top}\"\nkind = \"theme\"\n")).unwrap();
+    let library = read_library(&client, false).await.unwrap();
+    let proposal = cimx::themes::make(&client, &proposed, &library, &state, &proposed.themes[0]).await.unwrap();
+    assert_eq!(proposal.described, 3);
+    assert_eq!(proposal.values.iter().map(|value| (value.value.as_str(), value.pictures)).collect::<Vec<_>>(), [(theme.as_str(), 2)]);
+    let nothing = cimx::themes::adopt(&client, &proposed, &library, &state, &proposed.themes[0], true).await.unwrap();
+    assert!(nothing.tag.is_empty(), "a value only proposed is never given");
+    assert!(client.tags().await.unwrap().iter().all(|tag| tag.value != theme), "no tag made");
+
+    // Declared by a person: the two pictures get it.
+    let adopted = Declaration::parse(&format!("[kinds.theme]\ntags = [\"{theme}\"]\n[[folders]]\nname = \"{top}\"\nlevels = [\"theme\"]\ngaps = \"skip\"\n[[themes]]\nfolder = \"{top}\"\nkind = \"theme\"\n")).unwrap();
+    let given = cimx::themes::adopt(&client, &adopted, &library, &state, &adopted.themes[0], true).await.unwrap();
+    assert_eq!(given.tag[&theme].len(), 2);
+    settle(&client).await;
+    for (index, id) in ids.iter().enumerate() {
+        assert_eq!(drive_tags(&client, id).await.contains(&theme), index < 2, "picture {index}");
+    }
+    for tag in client.tags().await.unwrap().into_iter().filter(|tag| [&top, &theme].contains(&&tag.value)) {
+        client.delete_tag(&tag.id).await.unwrap();
+    }
+}

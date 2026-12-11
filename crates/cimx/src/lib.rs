@@ -16,3 +16,4 @@ pub mod meter;
 pub mod rename;
 pub mod stack;
 pub mod status;
+pub mod themes;

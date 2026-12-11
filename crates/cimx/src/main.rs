@@ -93,6 +93,16 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Propose the values of each declared `[[themes]]` level (the themes of `photos`, say) from the described
+    /// pictures' words, without a model call; the proposal is kept in DIR and printed with the declaration lines that
+    /// would adopt it. With --apply, the values a person has declared among the kind's tags are given to the folder's
+    /// pictures that carry none (a proposed value that is not declared is never given).
+    Themes {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        apply: bool,
+    },
     /// Tag what the tree cannot place yet (rules, album places, complete folders from the pictures' own data), once;
     /// with --serve, as a helper woken by HTTP requests on the socket systemd passes (or --listen), ending when idle.
     Keep {
@@ -249,6 +259,28 @@ fn run(cli: Cli) -> Result<()> {
                     println!("{}\t{} -> {}", name.id, name.old.as_deref().unwrap_or("-"), name.new.as_deref().unwrap_or("-"));
                 }
                 eprintln!("{} name(s) {}", changed.len(), if apply { "written" } else { "would change (dry run; --apply to write)" });
+            }
+        }
+        Command::Themes { state, apply } => {
+            if declaration.themes.is_empty() {
+                anyhow::bail!("the declaration names no [[themes]] level");
+            }
+            let library = runtime.block_on(cimx::gallery::read_library(&client, false))?;
+            for themes in &declaration.themes {
+                let proposal = runtime.block_on(cimx::themes::make(&client, &declaration, &library, &state, themes))?;
+                let adopted = runtime.block_on(cimx::themes::adopt(&client, &declaration, &library, &state, themes, apply))?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"proposal": proposal, "adopted": adopted}))?);
+                    continue;
+                }
+                println!("# {} by {}: {} described pictures", themes.folder, themes.kind, proposal.described);
+                for value in &proposal.values {
+                    println!("{}	{}	{}", value.value, value.pictures, value.examples.join(" "));
+                }
+                print!("{}", proposal.toml());
+                for (value, ids) in &adopted.tag {
+                    println!("{} {value}: {} pictures", if apply { "tagged" } else { "would tag" }, ids.len());
+                }
             }
         }
         Command::Stack { apply } => {

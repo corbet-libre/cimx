@@ -41,7 +41,34 @@ pub struct Declaration {
     /// How pictures are described.
     #[serde(default)]
     pub describe: Describe,
+    /// The levels whose values machines propose from the descriptions (`photos` by theme, say). A proposal is only
+    /// ever a proposal: a value is used once a person declares it among the kind's tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub themes: Vec<Themes>,
 }
+
+/// One level whose values are proposed by machine: the top folder, the kind of its level, and how many values a
+/// proposal offers at most, each held by at least `least` of the folder's described pictures (a share, 0 to 1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Themes {
+    pub folder: String,
+    pub kind: String,
+    #[serde(default = "default_theme_count")]
+    pub max: usize,
+    #[serde(default = "default_theme_share")]
+    pub least: f64,
+}
+
+fn default_theme_count() -> usize {
+    12
+}
+
+fn default_theme_share() -> f64 {
+    0.02
+}
+
+impl Eq for Themes {}
 
 /// How pictures are described: the language, the daily ceiling, and per category a profile.
 ///
@@ -483,6 +510,8 @@ pub enum DeclarationError {
     BadDescribe(String),
     #[error("rule {index}: {problem}")]
     BadRule { index: usize, problem: String },
+    #[error("themes {index}: {problem}")]
+    BadThemes { index: usize, problem: String },
     #[error("the tag `{tag}` is declared twice: {first} and {second}; one tag must mean one thing")]
     Ambiguous { tag: String, first: String, second: String },
 }
@@ -512,6 +541,18 @@ impl Declaration {
     pub fn validate(&self) -> Result<(), DeclarationError> {
         if self.folders.is_empty() {
             return Err(DeclarationError::NoFolders);
+        }
+        for (index, themes) in self.themes.iter().enumerate() {
+            let problem = |problem: String| DeclarationError::BadThemes { index: index + 1, problem };
+            let Some(folder) = self.folders.iter().find(|folder| folder.name == themes.folder) else {
+                return Err(problem(format!("no top folder `{}`", themes.folder)));
+            };
+            if !folder.levels.contains(&themes.kind) {
+                return Err(problem(format!("`{}` has no level `{}`", themes.folder, themes.kind)));
+            }
+            if themes.max == 0 || !(0.0..=1.0).contains(&themes.least) {
+                return Err(problem("`max` must be at least 1 and `least` a share from 0 to 1".to_owned()));
+            }
         }
         let mut meanings: HashMap<String, String> = HashMap::new();
         let mut claim = |tag: &str, meaning: String| -> Result<(), DeclarationError> {
