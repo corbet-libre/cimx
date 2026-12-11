@@ -173,7 +173,7 @@ pub struct Run {
 
 /// Find the stacks of the library; with `apply`, make them (`POST /stacks`, the primary first).
 pub async fn run(client: &immich_api::Client, declaration: &crate::declaration::Declaration, apply: bool) -> Result<Run, immich_api::ApiError> {
-    use futures_util::{StreamExt, TryStreamExt};
+    use futures_util::StreamExt;
     let library = crate::gallery::read_library(client, false).await?;
     let top: BTreeSet<&str> = declaration.folders.iter().map(|folder| folder.tag()).collect();
     let mut albums_of: HashMap<&str, BTreeSet<String>> = HashMap::new();
@@ -208,15 +208,22 @@ pub async fn run(client: &immich_api::Client, declaration: &crate::declaration::
     let confirmed: Vec<bool> = futures_util::stream::iter(checks.iter().map(|candidate| (*candidate).clone()))
         .map(|candidate| async move {
             let query = immich_api::SmartQuery { similar_to: Some(candidate.first.clone()), ..immich_api::SmartQuery::default() };
-            let nearest = client.smart_search(&query, 4).await?;
-            Ok::<_, immich_api::ApiError>(nearest.iter().filter(|asset| asset.id != candidate.first).take(3).any(|asset| asset.id == candidate.second))
+            // A Gallery without similarity (machine learning off, or no embedding yet) joins nothing by this rule.
+            match client.smart_search(&query, 4).await {
+                Ok(nearest) => nearest.iter().filter(|asset| asset.id != candidate.first).take(3).any(|asset| asset.id == candidate.second),
+                Err(error) => {
+                    log::debug!("no similarity for {}: {error}", candidate.first);
+                    false
+                }
+            }
         })
         .buffered(4)
-        .try_collect()
-        .await?;
+        .collect()
+        .await;
     let mut joined: Vec<Candidate> = found.iter().filter(|candidate| !candidate.needs_similarity()).cloned().collect();
     joined.extend(checks.iter().zip(&confirmed).filter(|(_, similar)| **similar).map(|(candidate, _)| (*candidate).clone()));
-    let duplicates: Vec<Vec<String>> = client.duplicates().await?.into_iter().map(|group| group.assets.into_iter().map(|asset| asset.id).collect()).collect();
+    let duplicates: Vec<Vec<String>> =
+        client.duplicates().await.unwrap_or_default().into_iter().map(|group| group.assets.into_iter().map(|asset| asset.id).collect()).collect();
     let stacks = propose(&stills, &joined, &duplicates);
     let mut made = 0;
     if apply {

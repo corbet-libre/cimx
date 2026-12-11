@@ -59,6 +59,18 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Describe pictures (newest first, one per stack) within the declared daily ceiling. A dry run lists what would be
+    /// described and its estimate; --apply calls the provider (account in CIMX_CF_ACCOUNT, token in the file
+    /// CIMX_CF_TOKEN_FILE) and writes descriptions and records.
+    Describe {
+        /// The state folder: the meter's ledgers and what was described.
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        #[arg(long)]
+        apply: bool,
+    },
     /// Tag what the tree cannot place yet (rules, album places, complete folders from the pictures' own data), once;
     /// with --serve, as a helper woken by HTTP requests on the socket systemd passes (or --listen), ending when idle.
     Keep {
@@ -133,6 +145,21 @@ fn run(cli: Cli) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     match cli.command {
         Command::Check { .. } | Command::Status { .. } => unreachable!("answered above"),
+        Command::Describe { state, limit, apply } => {
+            let provider = if apply {
+                let account = std::env::var("CIMX_CF_ACCOUNT").context("CIMX_CF_ACCOUNT is not set")?;
+                let file = std::env::var("CIMX_CF_TOKEN_FILE").context("CIMX_CF_TOKEN_FILE is not set")?;
+                let token = std::fs::read_to_string(&file).with_context(|| format!("cannot read {file}"))?.trim().to_owned();
+                Some(cimx::describe::Provider { account, token })
+            } else {
+                None
+            };
+            let done = runtime.block_on(cimx::describe::run(&client, &declaration, &state, limit, provider.as_ref()))?;
+            println!("{}", serde_json::to_string_pretty(&done)?);
+            if !apply {
+                eprintln!("dry run: no call to the provider, nothing written");
+            }
+        }
         Command::Stack { apply } => {
             let done = runtime.block_on(cimx::stack::run(&client, &declaration, apply))?;
             if cli.json {
@@ -310,6 +337,9 @@ fn status(cli: &Cli, mount: Option<&Path>, state: Option<&Path>, hunt: bool) -> 
             let declaration = Declaration::read(cli.declaration.as_deref().context("--hunt needs the declaration")?)?;
             let library = runtime.block_on(read_library(&client(cli.server.as_deref(), cli.key_file.as_deref())?, true))?;
             report.hunt = Some(cimx::status::hunt_counts(&build(&declaration, &library).findings));
+            let done = cimx::describe::described(&state);
+            report.describe_pictures_waiting = Some(library.pictures.keys().filter(|id| !done.contains(*id)).count());
+            report.describe_units_ceiling = Some(f64::from(declaration.describe.neurons_per_day));
         }
     }
     println!("{}", serde_json::to_string_pretty(&report)?);

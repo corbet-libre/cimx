@@ -292,3 +292,22 @@ async fn the_keeper_tags_by_rules_fills_complete_folders_and_places_strays_and_i
         client.delete_tag(&tag.id).await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn stacking_and_describing_dry_runs_read_and_plan_but_write_nothing() {
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let declaration = Declaration::parse(&format!("[[folders]]\nname = \"cxd{run}\"\n")).unwrap();
+    for index in 0..2 {
+        let file = unique_png(&format!("{run}-describe-{index}"));
+        client.upload_asset(&file, &format!("describe-{run}-{index}.png"), chrono::Utc::now(), chrono::Utc::now()).await.unwrap();
+    }
+    let stacks = cimx::stack::run(&client, &declaration, false).await.unwrap();
+    assert_eq!(stacks.made, 0, "a dry run makes no stack");
+    let state = std::env::temp_dir().join(format!("cimx-contract-describe-{run}"));
+    let planned = cimx::describe::run(&client, &declaration, &state, 5, None).await.unwrap();
+    assert!(planned.items.len() >= 2 && planned.items.iter().all(|item| item.status == "planned" && item.estimate > 0.0), "{planned:?}");
+    assert_eq!(planned.used_today, 0.0, "nothing was spent");
+    assert!(cimx::describe::described(&state).is_empty(), "nothing marked as described");
+}

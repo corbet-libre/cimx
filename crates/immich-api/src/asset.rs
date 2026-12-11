@@ -151,6 +151,8 @@ pub struct Asset {
     /// The camera's make and model from the file's metadata, when it has them.
     pub make: Option<String>,
     pub model: Option<String>,
+    /// The description, as the Gallery shows it under the picture; `None` when empty.
+    pub description: Option<String>,
     /// Video length in milliseconds; `None` for images.
     pub duration_ms: Option<u64>,
     pub stack_id: Option<String>,
@@ -191,6 +193,7 @@ struct ExifWire {
     country: Option<String>,
     make: Option<String>,
     model: Option<String>,
+    description: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -281,6 +284,7 @@ impl AssetWire {
             country: non_blank(exif.country),
             make: non_blank(exif.make),
             model: non_blank(exif.model),
+            description: non_blank(exif.description),
             duration_ms: self.duration.as_ref().and_then(DurationWire::to_milliseconds),
             stack_id: self.stack.and_then(|stack| non_blank(stack.id)),
             live_photo_video_id: non_blank(self.live_photo_video_id),

@@ -19,6 +19,8 @@
 //! ```
 
 use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +36,77 @@ pub struct Declaration {
     /// Rules that give a picture without any top folder's tag its first tags; the first that matches applies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
+    /// How pictures are described.
+    #[serde(default)]
+    pub describe: Describe,
+}
+
+/// How pictures are described: the language, the daily ceiling, and per category a profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Describe {
+    /// The language of captions and keywords.
+    #[serde(default = "default_language")]
+    pub language: String,
+    /// The provider's units a day, at most.
+    #[serde(default = "default_ceiling")]
+    pub neurons_per_day: u32,
+    /// Categories, a closed list: each by the top folder tags that put a picture in it. A picture in none is in
+    /// `default`. Who decides the category (these tags, or later a classifier choosing from this same list) is a seam.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub categories: BTreeMap<String, Vec<String>>,
+    /// Per category, how its pictures are described; a category without one uses `default`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, Profile>,
+}
+
+impl Default for Describe {
+    fn default() -> Describe {
+        Describe { language: default_language(), neurons_per_day: default_ceiling(), categories: BTreeMap::new(), profiles: BTreeMap::new() }
+    }
+}
+
+fn default_language() -> String {
+    "English".to_owned()
+}
+
+fn default_ceiling() -> u32 {
+    2000
+}
+
+/// How the pictures of one category are described.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    /// With at least this many characters of text the Gallery read in the picture, the picture itself is not sent:
+    /// the call is made from the facts and the text alone. `None`: the picture is always sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_only_from: Option<usize>,
+    /// The answer's token cap.
+    #[serde(default = "default_tokens")]
+    pub max_tokens: u32,
+}
+
+impl Default for Profile {
+    fn default() -> Profile {
+        Profile { text_only_from: None, max_tokens: default_tokens() }
+    }
+}
+
+fn default_tokens() -> u32 {
+    150
+}
+
+impl Describe {
+    /// The category of a picture with these tags: the first declared whose tags it carries, else `default`.
+    pub fn category(&self, tags: &std::collections::BTreeSet<String>) -> &str {
+        self.categories.iter().find(|(_, wanted)| wanted.iter().any(|tag| tags.contains(tag))).map_or("default", |(name, _)| name.as_str())
+    }
+
+    /// The profile of a category.
+    pub fn profile(&self, category: &str) -> Profile {
+        self.profiles.get(category).or_else(|| self.profiles.get("default")).cloned().unwrap_or_default()
+    }
 }
 
 /// A rule for pictures without any top folder's tag: every condition given must hold.
@@ -170,6 +243,8 @@ pub enum DeclarationError {
     KindTwice { folder: String, kind: String },
     #[error("the kind `{kind}`: {problem}")]
     BadDerive { kind: String, problem: String },
+    #[error("describe: {0}")]
+    BadDescribe(String),
     #[error("rule {index}: {problem}")]
     BadRule { index: usize, problem: String },
     #[error("the tag `{tag}` is declared twice: {first} and {second}; one tag must mean one thing")]
@@ -244,6 +319,15 @@ impl Declaration {
         }
         let declared = self.tags();
         let top: Vec<&str> = self.folders.iter().map(TopFolder::tag).collect();
+        let bad_describe = DeclarationError::BadDescribe;
+        for (category, tags) in &self.describe.categories {
+            if let Some(tag) = tags.iter().find(|tag| !top.contains(&tag.as_str())) {
+                return Err(bad_describe(format!("the category `{category}` names `{tag}`, which is no top folder's tag")));
+            }
+        }
+        if let Some(profile) = self.describe.profiles.keys().find(|name| *name != "default" && !self.describe.categories.contains_key(*name)) {
+            return Err(bad_describe(format!("a profile for `{profile}`, which is no declared category")));
+        }
         for (index, rule) in self.rules.iter().enumerate() {
             let bad = |problem: String| DeclarationError::BadRule { index: index + 1, problem };
             if let Some(tag) = rule.tags.iter().find(|tag| !declared.contains(tag)) {
@@ -374,6 +458,20 @@ mod tests {
         assert!(matches!(refused(&base.replace("derive = \"camera\"\n", "")), DeclarationError::BadDerive { .. }));
         assert!(matches!(refused(&format!("{base}[[rules]]\ntags = [\"phone\"]\nname = \"x\"\n")), DeclarationError::BadRule { .. }));
         assert!(matches!(refused(&format!("{base}[[rules]]\ntags = [\"shots\"]\n")), DeclarationError::BadRule { .. }));
+    }
+
+    #[test]
+    fn describing_has_defaults_and_categories_pick_profiles() {
+        let plain = Declaration::parse(EXAMPLE).unwrap();
+        assert_eq!((plain.describe.language.as_str(), plain.describe.neurons_per_day), ("English", 2000));
+        let text = format!("{EXAMPLE}\n[describe]\nlanguage = \"German\"\ncategories = {{ screenshot = [\"screenshots\"] }}\n[describe.profiles.screenshot]\ntext_only_from = 40\n");
+        let declared = Declaration::parse(&text).unwrap();
+        let tags = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<BTreeSet<String>>();
+        assert_eq!(declared.describe.category(&tags(&["screenshots", "laptop"])), "screenshot");
+        assert_eq!(declared.describe.category(&tags(&["photos"])), "default");
+        assert_eq!(declared.describe.profile("screenshot").text_only_from, Some(40));
+        assert_eq!(declared.describe.profile("default").max_tokens, 150);
+        assert!(Declaration::parse(&format!("{EXAMPLE}\n[describe.profiles.memes]\nmax_tokens = 100\n")).is_err(), "no such category");
     }
 
     #[test]

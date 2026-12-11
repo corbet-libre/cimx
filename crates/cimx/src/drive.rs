@@ -624,7 +624,7 @@ fn takes(mode: DuplicateMode, uploaded: &Uploaded) -> bool {
 }
 
 /// Write a file through a temporary one and a rename, synced, so a crash leaves the old or the new content.
-fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let part = path.with_extension("part");
     std::fs::write(&part, bytes)?;
     std::fs::File::open(&part)?.sync_all()?;

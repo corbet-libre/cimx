@@ -127,6 +127,34 @@ runs a pass (requests during a pass make one more after it), and ends after `--i
 `AssetCreate` and one on `AssetMetadataExtraction` (when the picture's date and camera are known), named
 `cimx keeper (<trigger>)`.
 
+### Stacks and descriptions
+
+`cimx stack` lists the stacks its rules would make, and `--apply` makes them (the primary first): bursts (the same
+camera model, at most 2 s apart), series (2 to 10 s, the second among the three the Gallery finds most like the
+first), camera-less series (the same name family, under 10 s, similar), and the Gallery's own duplicate groups.
+Videos, pictures already stacked, and pictures whose albums or top folder tags differ never stack. A favourite
+leads, else the earliest taken.
+
+`cimx describe --state DIR` describes pictures with a vision model, newest first and one per stack, within a daily
+ceiling of the provider's units (Neurons). A dry run lists what it would send and the estimate of each; `--apply`
+calls the provider (`CIMX_CF_ACCOUNT`, and the token in the file `CIMX_CF_TOKEN_FILE`). Each call first reserves its
+worst case in the day's ledger in `DIR` under a file lock, so no two runs together pass the ceiling; the provider's
+reported units then replace the reservation. An answer that runs to its cap, is not JSON or breaks the schema is
+retried once in plain JSON mode. The caption and its keywords go into the picture's description (and its stack
+members'), but only over an empty description, a camera or app placeholder, or the text this machinery wrote last; a
+person's text is never replaced. The whole record goes into the picture's key-value metadata under `cimx.describe`.
+
+```toml
+[describe]
+language = "English"                         # of captions and keywords
+neurons_per_day = 2000
+categories = { screenshot = ["screenshots"] } # a closed list, by top folder tags; anything else is "default"
+
+[describe.profiles.screenshot]
+text_only_from = 40                          # with this much read text, the picture itself is not sent
+max_tokens = 150
+```
+
 ### Commands
 
 ```sh
@@ -135,6 +163,7 @@ cimx apply -d layout.toml               # the declared tags Immich lacks (dry ru
 cimx apply -d layout.toml --apply       # create them; running it again creates nothing
 cimx keep -d layout.toml                # one pass of the keeper (adds tags only)
 cimx stack -d layout.toml [--apply]     # the stacks the rules would make (dry run), or make them
+cimx describe -d layout.toml --state DIR [--limit N] [--apply]   # what would be described (dry run), or describe
 cimx hunt -d layout.toml                # pictures and albums the tree cannot place, and albums other users own
 cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands for
 cimx where -d layout.toml <asset id>    # every path a picture shows at
@@ -145,7 +174,8 @@ cimx status --mount ~/images [--state DIR] [--hunt]      # the drive's state as 
 
 `cimx status` prints one JSON object whose field names stay: `schema` (1), `mounted`, `online`, `outbox_waiting`,
 `outbox_failed`, `uploads_failed`, `renames_in_flight`, `pending_albums`, `hunt` (counts by fault, with `--hunt`),
-`describe_units_used`, `describe_units_ceiling`. A field that cannot be known is `null`, never missing; new fields
+`describe_units_used` (from the meter's ledger in the state folder), `describe_units_ceiling` and
+`describe_pictures_waiting` (both with `--hunt`). A field that cannot be known is `null`, never missing; new fields
 may be added, a changed meaning is a new `schema`.
 
 The server and an API key come from `--server` and `--key-file` (a file readable by its owner only), or

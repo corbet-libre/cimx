@@ -11,7 +11,7 @@ use crate::layout::Finding;
 /// The version of this object's shape: a field is only ever added; a change of meaning is a new version.
 pub const SCHEMA: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Status {
     pub schema: u32,
     /// Whether the drive is mounted at the mount point given; `null` without one.
@@ -30,9 +30,12 @@ pub struct Status {
     pub pending_albums: usize,
     /// The hunt's counts by fault (`untagged`, `gap`, `album-unplaced`, ...); `null` unless asked for.
     pub hunt: Option<BTreeMap<String, usize>>,
-    /// The describing step's units used today and its daily ceiling (not built yet).
-    pub describe_units_used: Option<u64>,
-    pub describe_units_ceiling: Option<u64>,
+    /// The describing step's units (Neurons) used today, by the meter's ledger in the state folder, and its ceiling
+    /// (with the declaration).
+    pub describe_units_used: Option<f64>,
+    pub describe_units_ceiling: Option<f64>,
+    /// Pictures not described yet (with `--hunt`).
+    pub describe_pictures_waiting: Option<usize>,
 }
 
 /// The drive's data folder: `$XDG_DATA_HOME/immich-mount`, else `~/.local/share/immich-mount`.
@@ -99,8 +102,9 @@ pub fn local(state: &Path, not_uploaded: &Path, mount_point: Option<&Path>) -> S
         renames_in_flight: 0,
         pending_albums: pending.len(),
         hunt: None,
-        describe_units_used: None,
+        describe_units_used: Some(crate::meter::Meter::new(state, 0.0).used_today()),
         describe_units_ceiling: None,
+        describe_pictures_waiting: None,
     }
 }
 
@@ -140,7 +144,7 @@ mod tests {
         assert_eq!((status.outbox_waiting, status.outbox_failed, status.uploads_failed, status.pending_albums), (2, 1, 1, 1));
         assert_eq!(status.mounted, Some(false));
         let text = serde_json::to_value(&status).unwrap();
-        for field in ["schema", "mounted", "online", "outbox_waiting", "outbox_failed", "uploads_failed", "renames_in_flight", "pending_albums", "hunt", "describe_units_used", "describe_units_ceiling"] {
+        for field in ["schema", "mounted", "online", "outbox_waiting", "outbox_failed", "uploads_failed", "renames_in_flight", "pending_albums", "hunt", "describe_units_used", "describe_units_ceiling", "describe_pictures_waiting"] {
             assert!(text.get(field).is_some(), "{field} is always there");
         }
     }
