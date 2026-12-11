@@ -12,6 +12,9 @@
 //! layout answers however long ago it was read, also after a restart (the declared folders, empty, when there is none).
 //! A file is kept in the outbox on local storage and sent when the server is back, oldest first. Anything that needs
 //! the server (making a folder, deleting, moving or renaming) is refused at once with the reason.
+//!
+//! Observability: whenever its state changes (the connection, the outbox, the empty albums) the drive writes its state
+//! as Prometheus text to `cimx.prom` in the state folder ([`crate::status`]).
 //! The files desktops leave beside pictures are taken and thrown away.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -113,6 +116,10 @@ struct Inner {
     /// The library last read, from the server in this run or else from `layout-cache.json`: the layout that answers
     /// while the server cannot be reached and nothing newer is held.
     last_read: Mutex<Option<Arc<Built>>>,
+    /// The folder of the files that were not uploaded, as `cimx status` counts them.
+    not_uploaded: PathBuf,
+    /// One writer of `cimx.prom` at a time, so the file is always the latest state.
+    prom: Mutex<()>,
 }
 
 impl Drive {
@@ -142,6 +149,8 @@ impl Drive {
             draining: tokio::sync::Mutex::new(()),
             layout_cache: state.join("layout-cache.json"),
             last_read: Mutex::new(None),
+            not_uploaded: crate::status::data_directory().join("not-uploaded"),
+            prom: Mutex::new(()),
         });
         inner.restore_layout();
         Ok(Drive { inner })
@@ -215,6 +224,27 @@ impl Inner {
         }
     }
 
+    /// Write the drive's state to `cimx.prom` in the state folder. It never fails an operation: a file that cannot be
+    /// written is logged.
+    fn write_prom(&self) {
+        let _writing = self.prom.lock().expect("prom lock");
+        let status = crate::status::Status {
+            online: Some(self.online.load(Ordering::SeqCst)),
+            describe_units_used: None,
+            ..crate::status::local(&self.state, &self.not_uploaded, None, None)
+        };
+        if let Err(error) = crate::status::write_prometheus(&self.state, &status) {
+            log::warn!("could not write {} in {}: {error}", crate::status::PROMETHEUS_FILE, self.state.display());
+        }
+    }
+
+    /// Note whether the server can be reached; a change is written to `cimx.prom`.
+    fn set_online(&self, online: bool) {
+        if self.online.swap(online, Ordering::SeqCst) != online {
+            self.write_prom();
+        }
+    }
+
     /// Refuse at once what only the server can do while it cannot be reached; `what` names it.
     fn needs_server(&self, what: &str) -> Result<(), StoreError> {
         match self.online.load(Ordering::SeqCst) {
@@ -249,7 +279,7 @@ impl Inner {
             Err(error) => return Err(error),
         };
         // The server answered: whatever marked it unreachable (a failed upload) is over.
-        self.online.store(true, Ordering::SeqCst);
+        self.set_online(true);
         self.follow(&library.tags);
         self.keep_layout(&library);
         let layout = build(&self.declaration(), &library);
@@ -311,7 +341,9 @@ impl Inner {
     }
 
     fn keep_pending(&self, pending: &[PendingAlbum]) -> std::io::Result<()> {
-        write_durably(&self.pending_file, &serde_json::to_vec_pretty(pending).expect("pending albums serialise"))
+        write_durably(&self.pending_file, &serde_json::to_vec_pretty(pending).expect("pending albums serialise"))?;
+        self.write_prom();
+        Ok(())
     }
 
     /// Upload and place a file; with `queue`, a file the server cannot be reached for waits in the outbox.
@@ -333,7 +365,7 @@ impl Inner {
         let uploaded = match self.uploader.upload(file, name, modified).await {
             Ok(uploaded) => uploaded,
             Err(UploadError::Source(SourceError::Offline(reason))) => {
-                self.online.store(false, Ordering::SeqCst);
+                self.set_online(false);
                 if !queue {
                     return Err(StoreError::Source(SourceError::Offline(reason)));
                 }
@@ -697,7 +729,9 @@ impl Inner {
         std::fs::copy(file, &bytes)?;
         std::fs::File::open(&bytes)?.sync_all()?;
         let waiting = Waiting { path: path.to_vec(), name: name.to_owned(), modified };
-        write_durably(&self.outbox.join(format!("{stem}.json")), &serde_json::to_vec(&waiting).expect("an outbox entry serialises"))
+        write_durably(&self.outbox.join(format!("{stem}.json")), &serde_json::to_vec(&waiting).expect("an outbox entry serialises"))?;
+        self.write_prom();
+        Ok(())
     }
 
     /// Send what waits, oldest first. A file the server takes leaves the outbox; one it refuses goes to `failed/`, kept.
@@ -716,6 +750,7 @@ impl Inner {
                     let _ = std::fs::remove_file(&entry);
                     let _ = std::fs::remove_file(&bytes);
                     sent += 1;
+                    self.write_prom();
                 }
                 Err(StoreError::Source(SourceError::Offline(_) | SourceError::Busy)) => break,
                 Err(error) => {
@@ -725,6 +760,7 @@ impl Inner {
                             let _ = std::fs::rename(file, self.outbox.join("failed").join(file_name));
                         }
                     }
+                    self.write_prom();
                 }
             }
         }
@@ -807,6 +843,7 @@ impl TreeExtension for Drive {
 
     fn connection(&self, online: bool) {
         self.inner.online.store(online, Ordering::SeqCst);
+        self.inner.write_prom();
         if online {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 let inner = self.inner.clone();
@@ -1058,5 +1095,47 @@ mod tests {
         // Back online, the same calls are tried (and here fail, nothing answers).
         drive.connection(true);
         assert!(!matches!(drive.remove(&photos, "p1").await, Err(StoreError::Source(SourceError::Offline(reason))) if reason.ends_with("needs the server")));
+    }
+
+    #[tokio::test]
+    async fn the_drive_writes_its_state_for_the_reporter_when_it_changes() {
+        let state = state();
+        let mut drive = drive(&state);
+        // The files kept for the user are the machine's own: here, two in a folder of this test.
+        let kept = state.join("kept");
+        std::fs::create_dir_all(kept.join("Trip")).unwrap();
+        std::fs::write(kept.join("Trip/a.jpg"), b"x").unwrap();
+        std::fs::write(kept.join("b.jpg"), b"x").unwrap();
+        Arc::get_mut(&mut drive.inner).unwrap().not_uploaded = kept;
+        let prom = || std::fs::read_to_string(state.join("cimx.prom")).unwrap_or_default();
+        assert_eq!(prom(), "", "nothing has changed yet");
+
+        // A save the server cannot be reached for: the entry waits, and the file says so.
+        let file = state.join("shot.png");
+        std::fs::write(&file, b"not really a png").unwrap();
+        let folder = path(&["f:screenshots", "t:laptop", "t:2026"]);
+        assert_eq!(drive.store(&folder, &file, "shot.png", Utc::now()).await, Ok(Stored::Queued));
+        let text = prom();
+        for sample in ["cimx_drive_online 0", "cimx_outbox_waiting 1", "cimx_outbox_failed 0", "cimx_uploads_failed 2", "cimx_pending_albums 0"] {
+            assert!(text.lines().any(|line| line == sample), "{sample} is missing from:\n{text}");
+        }
+        for unknown in ["cimx_drive_mounted", "cimx_renames_in_flight", "cimx_hunt_findings", "cimx_describe"] {
+            assert!(!text.contains(unknown), "the drive does not know {unknown}");
+        }
+        assert!(text.contains("# HELP cimx_outbox_waiting ") && text.contains("# TYPE cimx_outbox_waiting gauge"));
+        assert_eq!(std::fs::read_dir(&state).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().ends_with(".part")).count(), 0, "no temporary file stays");
+
+        // An album made in the tree, once the server is thought to answer again (the drain this starts waits for the
+        // test's next await).
+        drive.connection(true);
+        assert!(prom().contains("cimx_drive_online 1\n"));
+        assert_eq!(drive.make_folder(&path(&["f:photos"]), "Party"), Ok("p:Party".to_owned()));
+        assert!(prom().contains("cimx_pending_albums 1\n"));
+
+        // The file cannot be replaced (a folder is in its place): the operation still succeeds.
+        std::fs::remove_file(state.join("cimx.prom")).unwrap();
+        std::fs::create_dir(state.join("cimx.prom")).unwrap();
+        assert_eq!(drive.make_folder(&path(&["f:photos"]), "Other"), Ok("p:Other".to_owned()));
+        assert!(drive.list(&path(&["f:photos"])).await.unwrap().folders.iter().any(|folder| folder.key == "p:Other"));
     }
 }

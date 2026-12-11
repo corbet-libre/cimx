@@ -144,7 +144,8 @@ enum Command {
         apply: bool,
     },
     /// The drive's state as JSON with stable field names, for a reporter: mounted, online, the outbox, failed uploads,
-    /// empty albums waiting here, and with --hunt the hunt's counts. Needs no declaration unless --hunt is given.
+    /// empty albums waiting here, the renames not finished (with --renames), and with --hunt the hunt's counts. Needs
+    /// no declaration unless --hunt is given.
     Status {
         /// The drive's mount point.
         #[arg(long)]
@@ -155,6 +156,12 @@ enum Command {
         /// Also read the library and count the hunt's findings (needs the server, a key and the declaration).
         #[arg(long)]
         hunt: bool,
+        /// A rename state folder (the helper's `--renames`): the renames in it that are not finished are counted.
+        #[arg(long)]
+        renames: Option<PathBuf>,
+        /// Print Prometheus text instead of JSON: a series for each field that is known.
+        #[arg(long)]
+        prom: bool,
     },
     /// Rename a declared tag in Immich, and print the declaration as it must then read. A dry run unless --apply is
     /// given.
@@ -184,8 +191,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
-    if let Command::Status { mount, state, hunt } = &cli.command {
-        return status(&cli, mount.as_deref(), state.as_deref(), *hunt);
+    if let Command::Status { mount, state, hunt, renames, prom } = &cli.command {
+        return status(&cli, mount.as_deref(), state.as_deref(), *hunt, renames.as_deref(), *prom);
     }
     let declaration = Declaration::read(cli.declaration.as_deref().context("no declaration: give --declaration or CIMX_DECLARATION")?)?;
     let client = client(cli.server.as_deref(), cli.key_file.as_deref())?;
@@ -432,7 +439,7 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn status(cli: &Cli, mount: Option<&Path>, state: Option<&Path>, hunt: bool) -> Result<()> {
+fn status(cli: &Cli, mount: Option<&Path>, state: Option<&Path>, hunt: bool, renames: Option<&Path>, prom: bool) -> Result<()> {
     let data = cimx::status::data_directory();
     let state = match (state, cli.server.as_deref()) {
         (Some(state), _) => state.to_path_buf(),
@@ -442,7 +449,7 @@ fn status(cli: &Cli, mount: Option<&Path>, state: Option<&Path>, hunt: bool) -> 
         }
         (None, None) => bail!("no state folder: give --state, or --server to find the account's"),
     };
-    let mut report = cimx::status::local(&state, &data.join("not-uploaded"), mount);
+    let mut report = cimx::status::local(&state, &data.join("not-uploaded"), mount, renames);
     if let Some(server) = cli.server.as_deref() {
         let runtime = tokio::runtime::Runtime::new()?;
         report.online = Some(runtime.block_on(Client::new(server, None, USER_AGENT)?.ping()).is_ok());
@@ -457,7 +464,11 @@ fn status(cli: &Cli, mount: Option<&Path>, state: Option<&Path>, hunt: bool) -> 
             report.describe_units_ceiling = Some(f64::from(declaration.describe.neurons_per_day));
         }
     }
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    if prom {
+        print!("{}", report.prometheus());
+    } else {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    }
     Ok(())
 }
 

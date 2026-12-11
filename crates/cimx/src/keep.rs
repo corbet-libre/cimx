@@ -360,6 +360,39 @@ album = "Recents"
         assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
         tokio::time::timeout(std::time::Duration::from_secs(60), helper).await.expect("it ends once idle").unwrap();
     }
+
+    #[tokio::test]
+    async fn the_helper_writes_its_state_for_the_reporter_after_a_pass() {
+        let base = std::env::temp_dir().join(format!("cimx-keep-prom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (describing, renames) = (base.join("describing"), base.join("renames-state"));
+        std::fs::create_dir_all(&describing).unwrap();
+        std::fs::create_dir_all(renames.join("renames")).unwrap();
+        // 42 units used today, and one rename a stop left unfinished.
+        crate::meter::Meter::new(&describing, 2000.0).reserve("earlier", 42.0).unwrap().unwrap();
+        let journal = crate::rename::Journal {
+            old_id: "old".into(),
+            new_name: "new.jpg".into(),
+            step: crate::rename::Step::Recorded,
+            snapshot: crate::rename::Snapshot::default(),
+            new_id: None,
+        };
+        std::fs::write(renames.join("renames/old.json"), serde_json::to_vec(&journal).unwrap()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Nothing answers on port 9: the pass fails at once, and the state is written all the same.
+        let client = immich_api::Client::new("http://127.0.0.1:9", None, "cimx-tests")
+            .unwrap()
+            .with_retry_policy(immich_api::RetryPolicy { max_retries: 0, ..immich_api::RetryPolicy::default() });
+        let endpoints = crate::describe::Endpoints { order: Vec::new(), local: None, workers: None };
+        let describer = std::sync::Arc::new(Describer { state: describing.clone(), endpoints });
+        let helper = tokio::spawn(serve(listener, client, Declaration::parse(DECLARATION).unwrap(), std::time::Duration::from_millis(300), Some(describer), Some(renames)));
+        tokio::time::timeout(std::time::Duration::from_secs(60), helper).await.expect("it ends once idle").unwrap();
+        let text = std::fs::read_to_string(describing.join("cimx.prom")).expect("the pass wrote its state");
+        for sample in ["cimx_describe_units_used 42", "cimx_describe_units_ceiling 2000", "cimx_renames_in_flight 1"] {
+            assert!(text.lines().any(|line| line == sample), "{sample} is missing from:\n{text}");
+        }
+        assert!(!text.contains("cimx_outbox") && !text.contains("cimx_drive"), "the helper writes only what it knows");
+    }
 }
 
 /// What a pass of the keeper did and left.
@@ -428,6 +461,9 @@ pub async fn describe_pass(client: &immich_api::Client, declaration: &Declaratio
 /// With a rename state folder, `POST /rename` with `{"id": ..., "name": ...}` renames a picture for real
 /// ([`crate::rename`]): the preflight is answered at once (`202` accepted, `409` with the reason when something would be
 /// lost), the rename runs after it, one at a time; every wake first resumes the renames a stop left unfinished.
+///
+/// With a describer, `cimx.prom` in its state folder holds the state for the reporter after each pass: the day's units
+/// used against the ceiling, and the renames not finished.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     client: immich_api::Client,
@@ -457,8 +493,8 @@ pub async fn serve(
                     Ok(done) => log::info!("keeper pass: {}", serde_json::to_string(&done).unwrap_or_default()),
                     Err(error) => log::warn!("keeper pass failed: {error}"),
                 }
-                if let Some(describer) = describer {
-                    match describe_pass(&client, &declaration, &describer).await {
+                if let Some(describer) = &describer {
+                    match describe_pass(&client, &declaration, describer).await {
                         Ok(described) => log::info!("describing pass: {described} described"),
                         Err(error) => log::warn!("describing pass failed: {error}"),
                     }
@@ -472,6 +508,11 @@ pub async fn serve(
                             }
                             Err(error) => log::warn!("names: {error}"),
                         }
+                    }
+                    // The state for the reporter, as the pass left it.
+                    let status = crate::status::describing(&describer.state, f64::from(declaration.describe.neurons_per_day), renames.as_deref());
+                    if let Err(error) = crate::status::write_prometheus(&describer.state, &status) {
+                        log::warn!("could not write {} in {}: {error}", crate::status::PROMETHEUS_FILE, describer.state.display());
                     }
                 }
             }));

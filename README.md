@@ -289,14 +289,30 @@ cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands
 cimx where -d layout.toml <asset id>    # every path a picture shows at
 cimx rmdir -d layout.toml screenshots/laptop [--apply]   # what deleting that folder does (dry run), or do it
 cimx rename -d layout.toml laptop notebook [--apply]     # the declaration after a tag rename, or rename it in Immich
-cimx status --mount ~/images [--state DIR] [--hunt]      # the drive's state as JSON, for a reporter
+cimx status --mount ~/images [--state DIR] [--renames DIR] [--hunt] [--prom]   # the drive's state as JSON (or Prometheus text), for a reporter
 ```
 
-`cimx status` prints one JSON object whose field names stay: `schema` (1), `mounted`, `online`, `outbox_waiting`,
-`outbox_failed`, `uploads_failed`, `renames_in_flight`, `pending_albums`, `hunt` (counts by fault, with `--hunt`),
-`describe_units_used` (from the meter's ledger in the state folder), `describe_units_ceiling` and
-`describe_pictures_waiting` (both with `--hunt`). A field that cannot be known is `null`, never missing; new fields
-may be added, a changed meaning is a new `schema`.
+`cimx status` prints one JSON object whose field names stay: `schema` (2), `mounted`, `online`, `outbox_waiting`,
+`outbox_failed`, `uploads_failed`, `renames_in_flight` (the renames not finished in the rename state folder given with
+`--renames`, else `null`), `pending_albums`, `hunt` (counts by fault, with `--hunt`), `describe_units_used` (from the
+meter's ledger in the state folder), `describe_units_ceiling` and `describe_pictures_waiting` (both with `--hunt`). A
+field that cannot be known is `null`, never missing; new fields may be added, a changed meaning is a new `schema`.
+
+`--prom` prints Prometheus text instead: a gauge for each field, with its help and type (`cimx_drive_mounted`,
+`cimx_drive_online`, `cimx_outbox_waiting`, `cimx_outbox_failed`, `cimx_uploads_failed`, `cimx_renames_in_flight`,
+`cimx_pending_albums`, `cimx_hunt_findings{fault="..."}`, `cimx_describe_units_used`, `cimx_describe_units_ceiling`,
+`cimx_describe_pictures_waiting`). A field that is `null` is left out. The drive and the helper write the same text
+themselves, so a reporter needs no call, as `cimx.prom` in their state folders (through a temporary file and a rename):
+
+| Written by | Into | When | Series |
+|---|---|---|---|
+| The drive | Its state folder | The connection changes, a save is queued, sent or refused, the empty albums change | `cimx_drive_online`, `cimx_outbox_waiting`, `cimx_outbox_failed`, `cimx_uploads_failed`, `cimx_pending_albums` |
+| The helper (`cimx keep --serve --describe DIR`) | `DIR` | After each pass | `cimx_describe_units_used`, `cimx_describe_units_ceiling`, `cimx_renames_in_flight` (of its `--renames` folder, when it has one) |
+
+Each writes only what it knows, so the two files never carry the same series. A file holds the state as of the last
+change, and its age is that state's age. Writing it never fails an operation: when it cannot be written, the drive or
+the helper logs a warning and goes on. The helper's state folder is its own: when it is the drive's, the later write
+replaces the other's file.
 
 The server and an API key come from `--server` and `--key-file` (a file readable by its owner only), or
 `CIMX_SERVER` and `CIMX_KEY_FILE`; the declaration from `-d` or `CIMX_DECLARATION`. `--json` prints JSON. The key
