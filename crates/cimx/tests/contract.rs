@@ -1014,3 +1014,42 @@ async fn a_slow_server_never_makes_a_visit_an_error_and_the_read_shows_when_it_l
         client.delete_tag(&tag.id).await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn after_a_restart_with_a_slow_server_the_first_listing_is_the_one_before_the_restart() {
+    use std::time::{Duration, Instant};
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let (top, device) = (format!("cxrestart{run}"), format!("cxrestartdev{run}"));
+    let declaration = Declaration::parse(&format!("[kinds.device]\ntags = [\"{device}\"]\n[[folders]]\nname = \"{top}\"\nlevels = [\"device\"]\n")).unwrap();
+    let name = format!("restart-{run}.png");
+    let picture = tagged_picture(&client, &run, &name, &[&top, &device]).await;
+    let album = client.create_album(&immich_api::NewAlbum { name: format!("cxrestartalbum{run}"), asset_ids: vec![picture.clone()], ..immich_api::NewAlbum::default() }).await.unwrap();
+    let state = std::env::temp_dir().join(format!("cimx-contract-restart-{run}"));
+    let deep = vec![top_key(&declaration.folders[0]), tag_key(&device)];
+    let in_album = [deep.clone(), vec![format!("a:{}", album.id)]].concat();
+    let shown = |listing: &immich_mount_core::tree::ExtensionListing| {
+        (listing.folders.iter().map(|folder| folder.name.clone()).collect::<Vec<_>>(), listing.assets.iter().map(|asset| asset.id.clone()).collect::<Vec<_>>())
+    };
+
+    // The run before the restart reads the library and keeps it.
+    let before = Drive::new(declaration.clone(), client.clone(), &state).unwrap();
+    assert!(before.read_now().await);
+    let listed_before = [shown(&before.list(&deep).await.unwrap()), shown(&before.list(&in_album).await.unwrap())];
+    assert_eq!(listed_before[1].1, std::slice::from_ref(&picture));
+    drop(before);
+
+    // Restarted with a slow server: the first listings are the ones before, at once.
+    let slow = Client::new(&slow_proxy(Duration::from_secs(4)).await, Some(Credential::ApiKey(env("IMMICH_API_KEY_FULL"))), "cimx/contract-tests").unwrap();
+    let after = Drive::new(declaration.clone(), slow, &state).unwrap();
+    let started = Instant::now();
+    let listed_after = [shown(&after.list(&deep).await.unwrap()), shown(&after.list(&in_album).await.unwrap())];
+    assert!(started.elapsed() < Duration::from_secs(1), "no visit waits for the read: {:?}", started.elapsed());
+    assert_eq!(listed_after, listed_before);
+
+    client.delete_album(&album.id).await.unwrap();
+    for tag in client.tags().await.unwrap().into_iter().filter(|tag| [&top, &device].contains(&&tag.value)) {
+        client.delete_tag(&tag.id).await.unwrap();
+    }
+}

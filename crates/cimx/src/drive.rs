@@ -122,6 +122,10 @@ struct Inner {
     built: Mutex<Option<Held>>,
     /// Whether a read of the library runs now; there is never more than one.
     reading: AtomicBool,
+    /// Whether a visit has waited for a read already: with nothing held, only the first one waits.
+    waited: AtomicBool,
+    /// Whether a read has landed in this run (the first is logged at `info`).
+    landed: AtomicBool,
     /// Set when what was read went out of date while a read ran: what it brings is out of date at once.
     read_again: AtomicBool,
     /// Counts the reads that ended, well or not, so a visit can wait a moment for the one it started.
@@ -169,6 +173,8 @@ impl Drive {
             renamer: OnceLock::new(),
             built: Mutex::new(None),
             reading: AtomicBool::new(false),
+            waited: AtomicBool::new(false),
+            landed: AtomicBool::new(false),
             read_again: AtomicBool::new(false),
             reads: tokio::sync::watch::Sender::new(0),
             during_read: Mutex::new(None),
@@ -282,7 +288,25 @@ impl Inner {
     /// another declaration is as good: the layout is built from the library alone). A file that cannot be read is
     /// ignored; the next read of the library makes a new one.
     fn restore_layout(&self) {
-        let Some(library) = std::fs::read(&self.layout_cache).ok().and_then(|bytes| serde_json::from_slice::<Library>(&bytes).ok()) else { return };
+        let bytes = match std::fs::read(&self.layout_cache) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                log::info!("no library kept by an earlier run in {}: the declared folders answer, empty, until the first read", self.layout_cache.display());
+                return;
+            }
+            Err(error) => {
+                log::warn!("the library kept by an earlier run cannot be read ({}): {error}", self.layout_cache.display());
+                return;
+            }
+        };
+        let library = match serde_json::from_slice::<Library>(&bytes) {
+            Ok(library) => library,
+            Err(error) => {
+                log::warn!("the library kept by an earlier run is not usable ({}): {error}", self.layout_cache.display());
+                return;
+            }
+        };
+        log::info!("the library kept by an earlier run answers until the first read: {} pictures, {} albums", library.pictures.len(), library.albums.len());
         self.follow(&library.tags);
         let layout = build(&self.declaration(), &library);
         *self.built.lock().expect("layout lock") = Some(Held { built: Arc::new(Built { library, layout }), read_at: None });
@@ -335,23 +359,27 @@ impl Inner {
         self.built.lock().expect("layout lock").as_ref().map(|held| held.built.clone())
     }
 
-    /// The layout to answer from. A fresh one at once; else a read is started, and the visit that started it (or any,
-    /// while nothing is held) waits up to [`LISTING_WAIT`] for it. Past that the layout held answers however old, and
-    /// with none the declared folders, empty: a slow server makes the tree old, never an error.
+    /// The layout to answer from. A fresh one at once; else a read is started in the background and the layout held
+    /// answers at once, however old (after a restart, the library the last run kept). Only with nothing held at all,
+    /// the very first start, does one visit wait, once, up to [`LISTING_WAIT`]; past that, and for every other visit,
+    /// the declared folders answer, empty. A slow server makes the tree old, never an error, and never slow.
     async fn layout(&self) -> Arc<Built> {
         if let Some(built) = self.fresh() {
             return built;
         }
         let mut ended = self.reads.subscribe();
         let seen = *ended.borrow_and_update();
-        let started = self.start_read();
-        if started || self.held().is_none() {
-            let _ = tokio::time::timeout(LISTING_WAIT, ended.wait_for(|count| *count != seen)).await;
-        }
+        self.start_read();
         if let Some(built) = self.held() {
             return built;
         }
-        log::info!("the library is still being read; the declared folders answer, empty");
+        if !self.waited.swap(true, Ordering::SeqCst) {
+            let _ = tokio::time::timeout(LISTING_WAIT, ended.wait_for(|count| *count != seen)).await;
+            if let Some(built) = self.held() {
+                return built;
+            }
+            log::info!("the library is still being read; the declared folders answer, empty, until it is");
+        }
         Arc::new(Built { layout: build(&self.declaration(), &Library::default()), library: Library::default() })
     }
 
@@ -388,7 +416,7 @@ impl Inner {
                 }
                 let took = started.elapsed();
                 let report = format!("the library was read in {} ms: {pictures} pictures, {albums} albums", took.as_millis());
-                if took >= SLOW_READ {
+                if took >= SLOW_READ || !self.landed.swap(true, Ordering::SeqCst) {
                     log::info!("{report}");
                 } else {
                     log::debug!("{report}");
@@ -1207,23 +1235,36 @@ mod tests {
         let (server, serving) = silent_server().await;
         let state = state();
         let drive = drive_at(&server, &state);
-        // Nothing held yet: every declared folder answers, empty, within the wait; none is an error.
+        // Nothing held yet: one visit waits, once; every declared folder answers, empty; none is an error.
         let root = drive.list(&[]).await.unwrap();
+        let started = Instant::now();
         for folder in &root.folders {
-            let started = Instant::now();
             let listing = drive.list(&path(&[&folder.key])).await.unwrap_or_else(|error| panic!("{} failed: {error}", folder.name));
             assert!(listing.assets.is_empty(), "{}", folder.name);
-            assert!(started.elapsed() < LISTING_WAIT + Duration::from_secs(1), "{} took {:?}", folder.name, started.elapsed());
         }
-        // A layout held, out of date: the visit that starts the read waits a moment, the next ones not at all.
+        assert!(started.elapsed() < LISTING_WAIT + Duration::from_millis(500), "the visits waited {:?} together", started.elapsed());
+        // A layout held, out of date: it answers at once while the read runs.
         drive.hold(library_with_album("Trip"));
         drive.forget();
+        for _ in 0..2 {
+            let started = Instant::now();
+            assert_eq!(picture_ids(&drive.list(&path(&["f:photos", "a:al"])).await.unwrap()), ["p1"]);
+            assert!(started.elapsed() < Duration::from_millis(500), "the held layout answers at once: {:?}", started.elapsed());
+        }
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_the_kept_library_answers_at_once_while_a_slow_server_is_read() {
+        let (server, serving) = silent_server().await;
+        let state = state();
+        drive(&state).inner.keep_layout(&library_with_album("Trip"));
+        let restarted = drive_at(&server, &state);
         let started = Instant::now();
-        assert_eq!(picture_ids(&drive.list(&path(&["f:photos", "a:al"])).await.unwrap()), ["p1"]);
-        assert!(started.elapsed() < LISTING_WAIT + Duration::from_secs(1));
-        let started = Instant::now();
-        assert_eq!(picture_ids(&drive.list(&path(&["f:photos", "a:al"])).await.unwrap()), ["p1"]);
-        assert!(started.elapsed() < Duration::from_millis(500), "a read runs already: {:?}", started.elapsed());
+        let photos = restarted.list(&path(&["f:photos"])).await.unwrap();
+        assert!(photos.folders.iter().any(|folder| folder.key == "a:al"), "the album folder is there: {:?}", photos.folders);
+        assert_eq!(picture_ids(&restarted.list(&path(&["f:photos", "a:al"])).await.unwrap()), ["p1"]);
+        assert!(started.elapsed() < Duration::from_millis(500), "no visit waits for the read: {:?}", started.elapsed());
         serving.abort();
     }
 

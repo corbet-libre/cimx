@@ -392,10 +392,12 @@ Immich shows within the layout's freshness window (ten minutes).
 
 The drive reads the library whole (one search per tag and per album) and lays it out at once; visits within ten
 minutes cost no request. A large library read from afar takes longer than a program waits for a folder, so no visit
-waits for a whole read: the visit that starts one waits two seconds for it, and past that the layout held answers,
-however old (the declared folders, empty, before the first read lands). The read goes on in the background; when it
-lands the drive tells the mount, and the next visit shows it. A slow server makes the tree old, never an error. A
-read that fails leaves the layout held and logs why.
+waits for a read: the layout held answers at once, however old, while the read runs in the background. After a
+restart that is the library the last run kept (`layout-cache.json`), so the tree looks as it did before the restart.
+Only the very first start, with nothing kept, has nothing to show: one visit waits up to two seconds for the first
+read, and until it lands the declared folders answer, empty. When a read lands the drive tells the mount, and the
+next visit shows it. A slow server makes the tree old, never an error and never slow. A read that fails leaves the
+layout held and logs why; the start logs what the kept library holds, or why there is none.
 
 A declared folder whose tag Immich does not have yet (before `cimx apply`) is there, empty, and takes files: the
 tag is made with the first file saved into it. Every refusal and every listing that fails is logged with its reason
