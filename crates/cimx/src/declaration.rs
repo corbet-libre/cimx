@@ -64,8 +64,8 @@ pub struct Describe {
     /// folder tag, before any classifier).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classify: Vec<ClassifyRule>,
-    /// Where descriptions come from, tried in this order: `local` (an OpenAI-compatible address of our own) and
-    /// `workers` (the hosted model, under the daily meter).
+    /// Where descriptions come from, tried in this order (default: `workers`, the hosted model, under the daily meter).
+    /// The mechanism also takes `local`, an OpenAI-compatible address, which nothing declares by default.
     #[serde(default = "default_endpoints")]
     pub endpoints: Vec<Endpoint>,
     /// The address of the local endpoint (`http://host:port/v1/chat/completions`) and its model's name.
@@ -119,7 +119,7 @@ pub enum Endpoint {
 }
 
 fn default_endpoints() -> Vec<Endpoint> {
-    vec![Endpoint::Local, Endpoint::Workers]
+    vec![Endpoint::Workers]
 }
 
 /// The local, OpenAI-compatible endpoint.

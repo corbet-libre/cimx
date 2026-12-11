@@ -442,6 +442,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "image",
  "immich-api",
  "immich-mount-core",
  "log",

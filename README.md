@@ -137,8 +137,9 @@ Videos, pictures already stacked, and pictures whose albums or top folder tags d
 leads, else the earliest taken.
 
 `cimx describe --state DIR` describes pictures with a vision model, newest first and one per stack, within a daily
-ceiling of the provider's units (Neurons). A dry run lists what it would send and the estimate of each; `--apply`
-calls the provider (`CIMX_CF_ACCOUNT`, and the token in the file `CIMX_CF_TOKEN_FILE`). Each call first reserves its
+ceiling of the provider's units (Neurons). A dry run lists what it would send and the estimate of each;
+`--preview` calls the model under the meter and writes nothing to the Gallery (descriptions, name parts and names
+are printed); `--apply` also writes them. Each call first reserves its
 worst case in the day's ledger in `DIR` under a file lock, so no two runs together pass the ceiling; the provider's
 reported units then replace the reservation. An answer that runs to its cap, is not JSON or breaks the schema is
 retried once in plain JSON mode. The caption and its keywords go into the picture's description (and its stack
@@ -173,8 +174,7 @@ model = false                                # never sent to the paid model
 category = "photos"
 camera = true
 
-endpoints = ["local", "workers"]             # where descriptions come from, in this order (under [describe])
-local = { url = "http://host:port/v1/chat/completions", model = "gemma4" }
+endpoints = ["workers"]                      # where descriptions come from (under [describe]): the hosted model
 
 [describe.names]
 max_words = 4
@@ -187,7 +187,9 @@ A name is composed by code from the picture's stored parts (the answer's fields,
 `people_named`): each slot of the profile's `name` takes the first of its parts that is known, the words are lowercase
 and joined by `_` (never a space), at most `max_words`. The parts are kept in the record, so `cimx names` can compose
 every name again under changed rules without a model call (a dry run lists old and new; `--apply` writes the records).
-The local endpoint costs nothing and is not metered; the hosted one (`workers`) is the capped overflow.
+Descriptions come from the hosted model (`workers`), under the daily meter; the credential is read from
+`CLOUDFLARE_ACCOUNT_ID` and `WORKERS_AI_TOKEN` in the environment. The picture sent is the Gallery's preview shrunk
+to 512 pixels on its long edge.
 
 ### Commands
 
@@ -197,7 +199,7 @@ cimx apply -d layout.toml               # the declared tags Immich lacks (dry ru
 cimx apply -d layout.toml --apply       # create them; running it again creates nothing
 cimx keep -d layout.toml                # one pass of the keeper (adds tags only)
 cimx stack -d layout.toml [--apply]     # the stacks the rules would make (dry run), or make them
-cimx describe -d layout.toml --state DIR [--limit N] [--apply]   # what would be described (dry run), or describe
+cimx describe -d layout.toml --state DIR [--limit N] [--spread] [--preview | --apply]   # plan, preview, or describe
 cimx names -d layout.toml --state DIR [--apply]                   # names composed again from stored parts
 cimx hunt -d layout.toml                # pictures and albums the tree cannot place, and albums other users own
 cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands for

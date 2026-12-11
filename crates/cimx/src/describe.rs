@@ -220,6 +220,19 @@ pub fn request(profile: &Resolved, categories: &[String], facts: &Facts, picture
     })
 }
 
+/// The long edge of the picture sent: the provider bills a fixed picture budget whatever the size (measured), so the
+/// smallest size that answers as well (512) keeps the transfer small.
+pub const EDGE: u32 = 512;
+
+/// The Gallery's preview shrunk to `EDGE` pixels on its long edge, as JPEG.
+pub fn shrink(preview: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let picture = image::load_from_memory(preview)?;
+    let small = if picture.width().max(picture.height()) > EDGE { picture.resize(EDGE, EDGE, image::imageops::FilterType::Triangle) } else { picture };
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(&small.to_rgb8())?;
+    Ok(out.into_inner())
+}
+
 /// The worst case of a call, reserved before it is made.
 pub fn estimate(profile: &Resolved, facts: &Facts, picture: bool) -> f64 {
     let characters = (profile.prompt.len() + facts.lines().len()) as f64;
@@ -330,8 +343,7 @@ pub struct Provider {
     pub token: String,
 }
 
-/// The endpoints a real run may use, in the declared order: the local one costs nothing and is not metered; the
-/// hosted one is the capped overflow, under the meter.
+/// The endpoints a run may use, in the declared order. The hosted one (the default) is under the daily meter.
 pub struct Endpoints {
     pub order: Vec<Endpoint>,
     pub local: Option<crate::declaration::Local>,
@@ -368,8 +380,8 @@ impl Endpoints {
     }
 }
 
-/// What a run does: plan only (no model call, no write), preview (the free local model only, nothing written), or
-/// apply (the declared endpoints, results written).
+/// What a run does: plan only (no model call, no write), preview (the declared endpoints under the meter, nothing
+/// written to the Gallery), or apply (the declared endpoints, results written).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Plan,
@@ -515,7 +527,7 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             run.items.push(item);
             continue;
         }
-        let picture = if item.text_only { None } else { Some(client.thumbnail(&asset.id, immich_api::ThumbnailSize::Preview).await?.0.to_vec()) };
+        let picture = if item.text_only { None } else { Some(shrink(&client.thumbnail(&asset.id, immich_api::ThumbnailSize::Preview).await?.0)?) };
         let mut record = Record {
             v: 1,
             prompt: PROMPT.to_owned(),
@@ -534,10 +546,9 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             neurons: 0.0,
             at: Utc::now().to_rfc3339(),
         };
-        // The declared endpoints in order; a local one that does not answer hands over to the next. A preview uses
-        // only the free local one.
+        // The declared endpoints in order; one that does not answer hands over to the next.
         let started = std::time::Instant::now();
-        'endpoints: for endpoint in endpoints.order.iter().copied().filter(|endpoint| mode == Mode::Apply || *endpoint == Endpoint::Local) {
+        'endpoints: for endpoint in endpoints.order.iter().copied() {
             for strict in [true, false] {
                 let reservation = match endpoint {
                     Endpoint::Workers if endpoints.workers.is_some() => match meter.reserve(&format!("{}-{}", asset.id, record.attempts), item.estimate)? {
@@ -769,14 +780,20 @@ mod tests {
     }
 
     #[test]
-    fn local_comes_first_and_workers_is_the_overflow() {
-        let local = Some(crate::declaration::Local { url: "http://127.0.0.1:9/v1/chat/completions".into(), model: "gemma".into() });
-        let workers = Some(Provider { account: "a".into(), token: "t".into() });
-        let both = Endpoints { order: vec![Endpoint::Local, Endpoint::Workers], local: local.clone(), workers };
-        assert_eq!(both.first(), Some(Endpoint::Local));
-        let hosted_only = Endpoints { order: vec![Endpoint::Local, Endpoint::Workers], local: None, workers: Some(Provider { account: "a".into(), token: "t".into() }) };
-        assert_eq!(hosted_only.first(), Some(Endpoint::Workers));
-        assert_eq!(Endpoints { order: vec![Endpoint::Workers], local, workers: None }.first(), None);
+    fn the_first_configured_endpoint_in_the_declared_order_is_used() {
+        let workers = || Some(Provider { account: "a".into(), token: "t".into() });
+        assert_eq!(crate::declaration::Describe::default().endpoints, [Endpoint::Workers], "hosted by default");
+        assert_eq!(Endpoints { order: vec![Endpoint::Workers], local: None, workers: workers() }.first(), Some(Endpoint::Workers));
+        assert_eq!(Endpoints { order: vec![Endpoint::Workers], local: None, workers: None }.first(), None, "nothing configured");
+    }
+
+    #[test]
+    fn previews_are_shrunk_to_the_measured_edge() {
+        let big = image::DynamicImage::new_rgb8(1440, 1080);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        big.write_to(&mut bytes, image::ImageFormat::Jpeg).unwrap();
+        let small = image::load_from_memory(&shrink(bytes.get_ref()).unwrap()).unwrap();
+        assert_eq!((small.width(), small.height()), (512, 384));
     }
 
     #[test]

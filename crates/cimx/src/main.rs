@@ -60,16 +60,16 @@ enum Command {
         apply: bool,
     },
     /// Describe pictures (newest first, one per stack). A dry run lists what would be described, its category and
-    /// where it came from, the endpoint and the estimate; --apply calls the declared endpoints in order (the local one
-    /// from the declaration; the hosted one with CIMX_CF_ACCOUNT and the token file CIMX_CF_TOKEN_FILE, under the
-    /// daily meter) and writes descriptions and records.
+    /// where it came from, the endpoint and the estimate; --preview calls the declared endpoints (the hosted one with
+    /// CLOUDFLARE_ACCOUNT_ID and WORKERS_AI_TOKEN from the environment, under the daily meter) and writes nothing to
+    /// the Gallery; --apply also writes descriptions and records.
     Describe {
         /// The state folder: the meter's ledgers and what was described.
         #[arg(long)]
         state: PathBuf,
         #[arg(long, default_value_t = 25)]
         limit: usize,
-        /// Call the free local endpoint only and write nothing: shows descriptions and names.
+        /// Call the declared endpoints under the meter and write nothing to the Gallery: shows descriptions and names.
         #[arg(long, conflicts_with = "apply")]
         preview: bool,
         /// Take the pictures in turn from each category.
@@ -164,25 +164,19 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Check { .. } | Command::Status { .. } => unreachable!("answered above"),
         Command::Describe { state, limit, preview, spread, apply } => {
-            let workers = match (std::env::var("CIMX_CF_ACCOUNT"), std::env::var("CIMX_CF_TOKEN_FILE")) {
-                (Ok(account), Ok(file)) => {
-                    let token = std::fs::read_to_string(&file).with_context(|| format!("cannot read {file}"))?.trim().to_owned();
-                    Some(cimx::describe::Provider { account, token })
-                }
+            let workers = match (std::env::var("CLOUDFLARE_ACCOUNT_ID"), std::env::var("WORKERS_AI_TOKEN")) {
+                (Ok(account), Ok(token)) if !account.is_empty() && !token.is_empty() => Some(cimx::describe::Provider { account, token }),
                 _ => None,
             };
             let endpoints = cimx::describe::Endpoints { order: declaration.describe.endpoints.clone(), local: declaration.describe.local.clone(), workers };
-            if apply && endpoints.first().is_none() {
-                bail!("no declared endpoint is configured");
-            }
-            if preview && endpoints.local.is_none() {
-                bail!("a preview needs the local endpoint ([describe] local)");
+            if (apply || preview) && endpoints.first().is_none() {
+                bail!("no declared endpoint is configured (the hosted one needs CLOUDFLARE_ACCOUNT_ID and WORKERS_AI_TOKEN)");
             }
             let mode = if apply { cimx::describe::Mode::Apply } else if preview { cimx::describe::Mode::Preview } else { cimx::describe::Mode::Plan };
             let done = runtime.block_on(cimx::describe::run(&client, &declaration, &state, limit, &endpoints, mode, spread))?;
             println!("{}", serde_json::to_string_pretty(&done)?);
             if !apply {
-                eprintln!("{}", if preview { "preview: the local model only, nothing written" } else { "dry run: no model call, nothing written" });
+                eprintln!("{}", if preview { "preview: model calls under the meter, nothing written to the Gallery" } else { "dry run: no model call, nothing written" });
             }
         }
         Command::Names { state, apply } => {
