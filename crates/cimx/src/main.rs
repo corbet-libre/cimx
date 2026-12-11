@@ -103,6 +103,10 @@ enum Command {
         /// Seconds without a request after which the helper ends.
         #[arg(long, default_value_t = 60)]
         idle: u64,
+        /// With --serve: after each keeper pass, describe the waiting pictures under the daily meter, with this state
+        /// folder (the hosted endpoint's CLOUDFLARE_ACCOUNT_ID and WORKERS_AI_TOKEN from the environment).
+        #[arg(long, requires = "serve")]
+        describe: Option<PathBuf>,
     },
     /// List pictures and albums whose tags keep them out of the tree; with --state, an untagged picture the classifier
     /// was not sure of is listed as needing it, with its best category.
@@ -171,11 +175,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Check { .. } | Command::Status { .. } => unreachable!("answered above"),
         Command::Describe { state, limit, preview, spread, ids, apply } => {
-            let workers = match (std::env::var("CLOUDFLARE_ACCOUNT_ID"), std::env::var("WORKERS_AI_TOKEN")) {
-                (Ok(account), Ok(token)) if !account.is_empty() && !token.is_empty() => Some(cimx::describe::Provider { account, token }),
-                _ => None,
-            };
-            let endpoints = cimx::describe::Endpoints { order: declaration.describe.endpoints.clone(), local: declaration.describe.local.clone(), workers };
+            let endpoints = endpoints(&declaration);
             if (apply || preview) && endpoints.first().is_none() {
                 bail!("no declared endpoint is configured (the hosted one needs CLOUDFLARE_ACCOUNT_ID and WORKERS_AI_TOKEN)");
             }
@@ -227,7 +227,7 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Command::Keep { serve, dry_run, listen, idle } => {
+        Command::Keep { serve, dry_run, listen, idle, describe } => {
             if !serve {
                 let done = runtime.block_on(cimx::keep::pass(&client, &declaration, !dry_run))?;
                 println!("{}", serde_json::to_string_pretty(&done)?);
@@ -239,9 +239,20 @@ fn run(cli: Cli) -> Result<()> {
                 (None, None) => bail!("no socket from systemd and no --listen"),
             };
             listener.set_nonblocking(true)?;
+            let describer = match describe {
+                Some(state) => {
+                    let endpoints = endpoints(&declaration);
+                    if endpoints.first().is_none() {
+                        bail!("no declared endpoint is configured (the hosted one needs CLOUDFLARE_ACCOUNT_ID and WORKERS_AI_TOKEN)");
+                    }
+                    std::fs::create_dir_all(&state).with_context(|| format!("cannot make {}", state.display()))?;
+                    Some(std::sync::Arc::new(cimx::keep::Describer { state, endpoints }))
+                }
+                None => None,
+            };
             runtime.block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener)?;
-                cimx::keep::serve(listener, client.clone(), declaration.clone(), std::time::Duration::from_secs(idle)).await;
+                cimx::keep::serve(listener, client.clone(), declaration.clone(), std::time::Duration::from_secs(idle), describer).await;
                 Ok::<_, anyhow::Error>(())
             })?;
         }
@@ -397,6 +408,15 @@ fn status(cli: &Cli, mount: Option<&Path>, state: Option<&Path>, hunt: bool) -> 
     }
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+/// The declared describing endpoints, the hosted one with its credential from the environment.
+fn endpoints(declaration: &Declaration) -> cimx::describe::Endpoints {
+    let workers = match (std::env::var("CLOUDFLARE_ACCOUNT_ID"), std::env::var("WORKERS_AI_TOKEN")) {
+        (Ok(account), Ok(token)) if !account.is_empty() && !token.is_empty() => Some(cimx::describe::Provider { account, token }),
+        _ => None,
+    };
+    cimx::describe::Endpoints { order: declaration.describe.endpoints.clone(), local: declaration.describe.local.clone(), workers }
 }
 
 fn client(server: Option<&str>, key_file: Option<&Path>) -> Result<Client> {

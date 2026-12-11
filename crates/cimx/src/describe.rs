@@ -357,6 +357,13 @@ pub fn shrink(preview: &[u8], edge: u32) -> anyhow::Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+/// The Gallery's preview of a picture, shrunk; `None` while the Gallery has made none yet (a new upload): the picture
+/// waits for a later pass rather than ending this one.
+async fn preview(client: &immich_api::Client, id: &str, edge: u32) -> Option<Vec<u8>> {
+    let bytes = client.thumbnail(id, immich_api::ThumbnailSize::Preview).await.ok()?.0;
+    shrink(&bytes, edge).ok()
+}
+
 /// The worst case of a call, reserved before it is made.
 pub fn estimate(profile: &Resolved, facts: &Facts, picture: bool) -> f64 {
     let characters = (profile.prompt.len() + facts.lines().len()) as f64;
@@ -675,6 +682,18 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             name: None,
             seconds: 0.0,
         };
+        // A picture the classifier already left unsettled waits without another read of the Gallery.
+        if let (None, Some(question)) = (&found, &question) {
+            if let Some(verdict) = verdicts.get(&asset.id).filter(|verdict| verdict.question == *question) {
+                if crate::classify::settles(verdict, declaration, crate::keep::received(declaration, &library, &asset.id)).is_none() {
+                    item.classifier = Some((verdict.category.clone(), verdict.probability));
+                    item.status = if verdict.settled { "received-no-place" } else { "needs-classifier" }.to_owned();
+                    item.category = "unsettled".to_owned();
+                    run.items.push(item);
+                    continue;
+                }
+            }
+        }
         let text: Vec<String> = client.asset_ocr(&asset.id).await.unwrap_or_default().into_iter().map(|read| read.text).collect();
         let facts = Facts {
             taken: asset.local_date_time,
@@ -704,7 +723,11 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
                     continue;
                 }
                 None => {
-                    let small = shrink(&client.thumbnail(&asset.id, immich_api::ThumbnailSize::Preview).await?.0, classifier.edge)?;
+                    let Some(small) = preview(client, &asset.id, classifier.edge).await else {
+                        item.status = "no-preview".to_owned();
+                        run.items.push(item);
+                        continue;
+                    };
                     let size = image::load_from_memory(&small).map(|picture| (picture.width(), picture.height())).unwrap_or((classifier.edge, classifier.edge));
                     let units = crate::classify::estimate(classifier, &state_text, crate::classify::picture_tokens(size.0, size.1));
                     let Some(reservation) = meter.reserve(&format!("{}-classify-{}", asset.id, Utc::now().timestamp_nanos_opt().unwrap_or_default()), units)? else {
@@ -775,7 +798,18 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             run.items.push(item);
             continue;
         }
-        let picture = if item.text_only { None } else { Some(shrink(&client.thumbnail(&asset.id, immich_api::ThumbnailSize::Preview).await?.0, EDGE)?) };
+        let picture = if item.text_only {
+            None
+        } else {
+            match preview(client, &asset.id, EDGE).await {
+                Some(picture) => Some(picture),
+                None => {
+                    item.status = "no-preview".to_owned();
+                    run.items.push(item);
+                    continue;
+                }
+            }
+        };
         let mut record = Record {
             v: 1,
             prompt: PROMPT.to_owned(),

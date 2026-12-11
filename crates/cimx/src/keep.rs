@@ -340,7 +340,7 @@ album = "Recents"
         let address = listener.local_addr().unwrap();
         // Nothing answers on port 9: the passes fail at once, which the helper logs and survives.
         let client = immich_api::Client::new("http://127.0.0.1:9", None, "cimx-tests").unwrap();
-        let helper = tokio::spawn(serve(listener, client, Declaration::parse(DECLARATION).unwrap(), std::time::Duration::from_millis(300)));
+        let helper = tokio::spawn(serve(listener, client, Declaration::parse(DECLARATION).unwrap(), std::time::Duration::from_millis(300), None));
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         stream.write_all(b"POST / HTTP/1.1\r\nHost: keeper\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
         let mut answer = String::new();
@@ -385,20 +385,50 @@ pub async fn pass(client: &immich_api::Client, declaration: &Declaration, apply:
     })
 }
 
+/// The describing that follows each keeper pass: the state folder (meter, verdicts, what was described) and the
+/// endpoints, as `cimx describe --apply` has them.
+pub struct Describer {
+    pub state: std::path::PathBuf,
+    pub endpoints: crate::describe::Endpoints,
+}
+
+/// The least room left on the day's meter worth a describing pass (about one picture).
+const ROOM: f64 = 15.0;
+
+/// A describing pass after a keeper pass: when the day's meter has room, every waiting picture, newest first, until
+/// the meter is full (the rest waits for a wake after the day turns). Returns how many pictures were described.
+pub async fn describe_pass(client: &immich_api::Client, declaration: &Declaration, describer: &Describer) -> anyhow::Result<usize> {
+    let meter = crate::meter::Meter::new(&describer.state, f64::from(declaration.describe.neurons_per_day));
+    if meter.ceiling() - meter.used_today() < ROOM {
+        return Ok(0);
+    }
+    let selection = crate::describe::Selection { limit: usize::MAX, ..Default::default() };
+    let run = crate::describe::run(client, declaration, &describer.state, &selection, &describer.endpoints, crate::describe::Mode::Apply).await?;
+    Ok(run.items.iter().filter(|item| item.status == "ok").count())
+}
+
 /// The keeper as a socket-started helper: every HTTP request on `listener` (the Gallery's workflow webhook, or anyone
 /// on the network the socket is bound to) asks for a pass and is answered `202` at once; requests during a pass make one
-/// more pass after it. It ends after `idle` without a request and without a pass, so it holds nothing while unused.
-pub async fn serve(listener: tokio::net::TcpListener, client: immich_api::Client, declaration: Declaration, idle: std::time::Duration) {
+/// more pass after it. With a describer, each keeper pass is followed by a describing pass under the daily meter. It
+/// ends after `idle` without a request and without a pass, so it holds nothing while unused; there is no timer: a day
+/// without any event leaves the backlog waiting until the next one.
+pub async fn serve(listener: tokio::net::TcpListener, client: immich_api::Client, declaration: Declaration, idle: std::time::Duration, describer: Option<std::sync::Arc<Describer>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let wanted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut running: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         if running.as_ref().is_none_or(|task| task.is_finished()) && wanted.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            let (client, declaration) = (client.clone(), declaration.clone());
+            let (client, declaration, describer) = (client.clone(), declaration.clone(), describer.clone());
             running = Some(tokio::spawn(async move {
                 match pass(&client, &declaration, true).await {
                     Ok(done) => log::info!("keeper pass: {}", serde_json::to_string(&done).unwrap_or_default()),
                     Err(error) => log::warn!("keeper pass failed: {error}"),
+                }
+                if let Some(describer) = describer {
+                    match describe_pass(&client, &declaration, &describer).await {
+                        Ok(described) => log::info!("describing pass: {described} described"),
+                        Err(error) => log::warn!("describing pass failed: {error}"),
+                    }
                 }
             }));
         }

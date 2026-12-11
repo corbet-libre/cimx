@@ -134,9 +134,22 @@ pub async fn add_tags(client: &Client, plan: &crate::layout::Plan) -> Result<(),
     if !missing.is_empty() {
         ids.extend(client.upsert_tags(&missing).await?.into_iter().map(|tag| (tag.value, tag.id)));
     }
+    // Every picture gets all its new tags in one call: the Gallery writes a picture's sidecar after each change and
+    // reads it back, so a second change to the same picture while that runs can be lost. Pictures with the same new
+    // tags share a call.
+    let mut wanted: std::collections::BTreeMap<&String, std::collections::BTreeSet<&String>> = std::collections::BTreeMap::new();
     for (tag, assets) in &plan.tag {
-        let id = ids.get(tag).ok_or_else(|| ApiError::Protocol(format!("Immich made no tag {tag}")))?;
-        client.tag_assets_with(std::slice::from_ref(id), &assets.iter().cloned().collect::<Vec<_>>()).await?;
+        for asset in assets {
+            wanted.entry(asset).or_default().insert(tag);
+        }
+    }
+    let mut groups: std::collections::BTreeMap<std::collections::BTreeSet<&String>, Vec<String>> = std::collections::BTreeMap::new();
+    for (asset, tags) in wanted {
+        groups.entry(tags).or_default().push(asset.clone());
+    }
+    for (tags, assets) in groups {
+        let tag_ids = tags.iter().map(|tag| ids.get(*tag).cloned().ok_or_else(|| ApiError::Protocol(format!("Immich made no tag {tag}")))).collect::<Result<Vec<_>, _>>()?;
+        client.tag_assets_with(&tag_ids, &assets).await?;
     }
     Ok(())
 }

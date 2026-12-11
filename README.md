@@ -141,6 +141,11 @@ ours = false                        # received: no metadata rule applies, the cl
 `cimx keep` runs one pass and prints what it did and what is left. `cimx keep --serve` is the helper next to the
 Gallery: started by systemd on its socket (or `--listen ADDR`), it answers every HTTP request with `202` at once and
 runs a pass (requests during a pass make one more after it), and ends after `--idle` seconds (60) without one.
+With `--describe DIR` (the describing state folder, the hosted model's credential in the environment) each keeper
+pass is followed by a describing pass: when the day's meter has room, every waiting picture, newest first, the
+classifier first for what the free steps do not settle, until the day's ceiling; a picture whose preview the Gallery
+has not made yet waits for a later pass. There is no timer: the helper is woken by the Gallery's events only, so a day
+without any event leaves the backlog waiting until the next one (a one-off request to the socket starts a pass).
 `cimx apply --keeper URL [--apply]` declares the Gallery's own workflows that wake it: one webhook step on
 `AssetCreate` and one on `AssetMetadataExtraction` (when the picture's date and camera are known), named
 `cimx keeper (<trigger>)`.
@@ -246,6 +251,7 @@ cimx check layout.toml                  # validate; print the skeleton it define
 cimx apply -d layout.toml               # the declared tags Immich lacks (dry run)
 cimx apply -d layout.toml --apply       # create them; running it again creates nothing
 cimx keep -d layout.toml                # one pass of the keeper (adds tags only)
+cimx keep -d layout.toml --serve --describe DIR   # the helper; each keeper pass followed by a describing pass
 cimx stack -d layout.toml [--apply]     # the stacks the rules would make (dry run), or make them
 cimx describe -d layout.toml --state DIR [--limit N] [--spread | --ids FILE] [--preview | --apply]   # plan, preview, or describe
 cimx names -d layout.toml --state DIR [--apply]                   # names composed again from stored parts

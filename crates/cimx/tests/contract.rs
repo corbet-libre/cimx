@@ -314,3 +314,103 @@ async fn stacking_and_describing_dry_runs_read_and_plan_but_write_nothing() {
     assert!(planned.items.iter().all(|item| item.category_from == "classifier" && item.endpoint.is_none()), "no rule settles a bare PNG; no endpoint configured");
     assert!(cimx::describe::recompose(&client, &declaration, &state, false).await.unwrap().is_empty(), "nothing described, nothing to rename");
 }
+
+/// A stand-in for a describing model: answers every request with one fixed description, as an OpenAI-compatible
+/// endpoint does, and counts the requests.
+async fn fake_model() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = calls.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { return };
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = vec![0u8; 65536];
+                loop {
+                    let Ok(count) = stream.read(&mut buffer).await else { return };
+                    if count == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| line.to_lowercase().strip_prefix("content-length:").map(|value| value.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = r#"{"caption":"A wide view of mountains above a lake.","setting":"lake","subject":"mountains","keywords":["mountains","lake","calm water"],"medium":"photo","people":0}"#;
+                let body = serde_json::json!({"choices": [{"message": {"content": answer}}], "usage": {"prompt_tokens": 600, "completion_tokens": 60}}).to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (url, calls)
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_keepers_helper_describes_waiting_pictures_after_its_pass_and_never_a_persons_text() {
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let (url, calls) = fake_model().await;
+    let declaration = Declaration::parse(&format!(
+        "[[folders]]\nname = \"cxe{run}\"\n[describe]\nendpoints = [\"local\"]\nlocal = {{ url = \"{url}\", model = \"fake\" }}\n"
+    ))
+    .unwrap();
+    let mut ids = Vec::new();
+    for index in 0..2 {
+        let file = unique_png(&format!("{run}-event-{index}"));
+        match client.upload_asset(&file, &format!("event-{run}-{index}.png"), chrono::Utc::now(), chrono::Utc::now()).await.unwrap() {
+            UploadOutcome::Created(id) => ids.push(id),
+            other => panic!("{other:?}"),
+        }
+    }
+    let persons = "Our holiday, day 3";
+    client.update_asset(&ids[1], &immich_api::AssetChanges { description: Some(persons.to_owned()), ..immich_api::AssetChanges::default() }).await.unwrap();
+    let state = std::env::temp_dir().join(format!("cimx-contract-event-{run}"));
+    std::fs::create_dir_all(&state).unwrap();
+    let endpoints = cimx::describe::Endpoints { order: declaration.describe.endpoints.clone(), local: declaration.describe.local.clone(), workers: None };
+    let describer = std::sync::Arc::new(cimx::keep::Describer { state: state.clone(), endpoints });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(30), Some(describer)));
+    let wake = || async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(b"POST / HTTP/1.1\r\nHost: keeper\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+    };
+    // A new upload has no preview at first: the helper is woken until both pictures are described (as the Gallery's
+    // events would wake it), within two minutes.
+    let expected = "A wide view of mountains above a lake.\nKeywords: mountains, lake, calm water.";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        wake().await;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let done = cimx::describe::described(&state);
+        if ids.iter().all(|id| done.contains(id)) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "not described within two minutes: {done:?}");
+    }
+    assert_eq!(client.asset(&ids[0]).await.unwrap().description.as_deref(), Some(expected), "described");
+    assert_eq!(client.asset(&ids[1]).await.unwrap().description.as_deref(), Some(persons), "a person's text is never replaced");
+    let record = client.asset_metadata_entry(&ids[0], cimx::describe::METADATA_KEY).await.unwrap();
+    assert_eq!(record.value["status"], "ok");
+    assert_eq!(record.value["name"], "mountains_lake", "the built-in profile has no slots: the keywords give the name");
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2, "the model was asked");
+    helper.abort();
+}
