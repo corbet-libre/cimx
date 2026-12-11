@@ -184,11 +184,32 @@ pub struct NameRules {
     pub hyphenated: Vec<String>,
     #[serde(default = "default_connectors")]
     pub connectors: Vec<String>,
+    /// The most words one part gives a name (a free text part, a printed title, is not cut).
+    #[serde(default = "default_part_words")]
+    pub part_words: usize,
+    /// The fewest words of a name: a shorter one is filled from the answer's keywords.
+    #[serde(default = "default_least_words")]
+    pub least_words: usize,
+}
+
+fn default_part_words() -> usize {
+    2
+}
+
+fn default_least_words() -> usize {
+    2
 }
 
 impl Default for NameRules {
     fn default() -> NameRules {
-        NameRules { max_words: default_max_words(), drop: default_drop(), hyphenated: Vec::new(), connectors: default_connectors() }
+        NameRules {
+            max_words: default_max_words(),
+            drop: default_drop(),
+            hyphenated: Vec::new(),
+            connectors: default_connectors(),
+            part_words: default_part_words(),
+            least_words: default_least_words(),
+        }
     }
 }
 
@@ -224,7 +245,7 @@ pub enum FieldKind {
     Text,
     /// One lowercase word, a to z, 2 to 20 letters.
     Word,
-    /// One or two such words.
+    /// One or two such words, separated by a space.
     Words,
     /// 3 to 8 lowercase words or short phrases.
     Phrases,
@@ -271,6 +292,13 @@ impl Default for Profile {
 
 fn default_tokens() -> u32 {
     150
+}
+
+impl Declaration {
+    /// Whether the top folder of this tag takes our own pictures only.
+    pub fn ours_only(&self, tag: &str) -> bool {
+        self.folders.iter().any(|folder| folder.tag() == tag && folder.ours_only)
+    }
 }
 
 impl Describe {
@@ -362,6 +390,10 @@ pub struct TopFolder {
     /// picture itself (`derive` of the kind), and the hunt lists the rest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub complete: bool,
+    /// Only our own pictures: a received one (from a source album declared `ours = false`) is never placed here,
+    /// whatever the classifier calls it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ours_only: bool,
 }
 
 impl TopFolder {
@@ -515,6 +547,9 @@ impl Declaration {
             }
             if let Some(tag) = source.tags.iter().find(|tag| !declared.contains(tag)) {
                 return Err(bad(format!("`{tag}` is not a declared tag")));
+            }
+            if source.ours == Some(false) && source.category.as_deref().is_some_and(|category| self.ours_only(category)) {
+                return Err(bad("a received picture cannot go into a folder of our own pictures only".to_owned()));
             }
         }
         for (name, profile) in &self.describe.profiles {

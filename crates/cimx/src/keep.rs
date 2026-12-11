@@ -21,6 +21,15 @@ use crate::declaration::{Declaration, Derive, Rule};
 use crate::layout::{build, place_of, Picture, Library, Plan};
 
 /// The tags the keeper adds, as a plan (tags only).
+/// Whether a picture was received rather than made by us: it is in a source album declared `ours = false`.
+pub fn received(declaration: &Declaration, library: &Library, id: &str) -> bool {
+    declaration
+        .source_albums
+        .iter()
+        .filter(|source| source.ours == Some(false))
+        .any(|source| library.albums.iter().any(|album| album.name == source.album && album.asset_ids.iter().any(|asset| asset == id)))
+}
+
 pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
     let layout = build(declaration, library);
     let top: Vec<&str> = declaration.folders.iter().map(|folder| folder.tag()).collect();

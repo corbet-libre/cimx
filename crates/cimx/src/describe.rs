@@ -126,24 +126,142 @@ pub fn parts_of(answer: &Answer, facts: &Facts, people_named: &[String], rules: 
     parts
 }
 
-/// A name composed from stored parts: each slot takes the first of its parts that is known; words are lowercase and
-/// joined by `_`, a hyphen inside a word becomes `_` unless the word is declared hyphenated, dropped words, words with
-/// a digit and repeated words are left out, at most `max_words` words. `None` when nothing is known.
-pub fn compose(parts: &BTreeMap<String, String>, slots: &[Vec<String>], rules: &NameRules) -> Option<String> {
+/// A word as it may stand in a file name: lowercase ASCII. German umlauts and `ß` are written out (`ü` -> `ue`), other
+/// accents are stripped, anything else outside a to z and 0 to 9 is left out. Names only: descriptions keep the text.
+pub fn ascii(word: &str) -> String {
+    const ACCENTS: [(&str, char); 19] = [
+        ("àáâãåāăą", 'a'), ("çćĉċč", 'c'), ("ďđ", 'd'), ("èéêëēĕėęě", 'e'), ("ĝğġģ", 'g'), ("ĥħ", 'h'), ("ìíîïĩīĭįı", 'i'), ("ĵ", 'j'),
+        ("ķ", 'k'), ("ĺļľŀł", 'l'), ("ñńņňŉ", 'n'), ("òóôõōŏőø", 'o'), ("ŕŗř", 'r'), ("śŝşš", 's'), ("ţťŧ", 't'), ("ùúûũūŭůűų", 'u'),
+        ("ŵ", 'w'), ("ýÿŷ", 'y'), ("źżž", 'z'),
+    ];
+    let mut out = String::new();
+    for character in word.to_lowercase().chars() {
+        match character {
+            'a'..='z' | '0'..='9' => out.push(character),
+            'ä' | 'æ' => out.push_str("ae"),
+            'ö' | 'œ' => out.push_str("oe"),
+            'ü' => out.push_str("ue"),
+            'ß' => out.push_str("ss"),
+            'þ' => out.push_str("th"),
+            other => out.extend(ACCENTS.iter().find(|(letters, _)| letters.contains(other)).map(|(_, plain)| *plain)),
+        }
+    }
+    out
+}
+
+/// A word's stem, enough to tell `kittens` and `kitten` are one word: a plural or verb ending taken off.
+pub fn stem(word: &str) -> String {
+    let long = |base: &str| base.len() >= 3;
+    if let Some(base) = word.strip_suffix("ies").filter(|base| long(base)) {
+        return format!("{base}y");
+    }
+    for ending in ["ing", "ed"] {
+        if let Some(base) = word.strip_suffix(ending).filter(|base| long(base)) {
+            return base.to_owned();
+        }
+    }
+    if let Some(base) = word.strip_suffix("es").filter(|base| long(base) && ["s", "x", "z", "ch", "sh"].iter().any(|end| base.ends_with(end))) {
+        return base.to_owned();
+    }
+    match word.strip_suffix('s').filter(|base| long(base) && !base.ends_with('s')) {
+        Some(base) => base.to_owned(),
+        None => word.to_owned(),
+    }
+}
+
+/// The words of a text as stems, for the check that a name word was really said.
+fn stems_of(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|character: char| !character.is_alphanumeric()).map(ascii).filter(|word| !word.is_empty()).map(|word| stem(&word))
+}
+
+/// What a name is checked against: the stems of the same answer's caption and keywords (a name word must occur there,
+/// else it is dropped: that keeps garbage tokens out without a dictionary), the keywords in order (to fill a name that
+/// came out too short), the category (a part that only repeats it says nothing), and the parts that are free text
+/// (printed titles: their words are not cut to `part_words`). An empty vocabulary checks nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Context {
+    pub vocabulary: BTreeSet<String>,
+    pub keywords: Vec<String>,
+    pub category: String,
+    pub free_text: BTreeSet<String>,
+}
+
+impl Context {
+    pub fn of(answer: Option<&Answer>, fields: &BTreeMap<String, FieldKind>, category: &str) -> Context {
+        let text = |name: &str| match answer.and_then(|answer| answer.get(name)) {
+            Some(Value::String(text)) => vec![text.clone()],
+            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+            _ => Vec::new(),
+        };
+        let keywords = text("keywords");
+        let vocabulary = text("caption").iter().chain(&keywords).flat_map(|text| stems_of(text).collect::<Vec<_>>()).collect();
+        let free_text = fields.iter().filter(|(_, kind)| **kind == FieldKind::Text).map(|(name, _)| name.clone()).collect();
+        Context { vocabulary, keywords, category: category.to_owned(), free_text }
+    }
+}
+
+/// A name composed from stored parts: each slot takes the first of its parts that gives a word; a part may be several
+/// words, at most `part_words` of them (a free text part, a printed title, is not cut), and the name has at most
+/// `max_words`. Words are lowercase ASCII joined by `_` (a hyphen splits words, unless the word is declared
+/// hyphenated). Left out: dropped words, words with a digit, a word not said in the answer's caption or keywords (the
+/// Gallery's facts excepted), a word whose stem is already in the name, and the category's own word. A name shorter
+/// than `least_words` is filled from the keywords. `None` when nothing is known.
+pub fn compose(parts: &BTreeMap<String, String>, slots: &[Vec<String>], rules: &NameRules, context: &Context) -> Option<String> {
+    let category = stem(&ascii(&context.category));
     let mut words: Vec<String> = Vec::new();
+    let mut stems: Vec<String> = Vec::new();
+    // Whether a word may join the name; it joins if so.
+    let mut take = |raw: &str, checked: bool, words: &mut Vec<String>| -> bool {
+        let lower = raw.to_lowercase();
+        let word = if rules.hyphenated.contains(&lower) { lower.split('-').map(ascii).collect::<Vec<_>>().join("-") } else { ascii(&lower) };
+        let root = stem(&word.replace('-', ""));
+        let repeated = stems.iter().any(|known| *known == root || (known.len().min(root.len()) >= 4 && (known.starts_with(&root) || root.starts_with(known.as_str()))));
+        // No digits in a name: a number only ever tells a stack's members apart, and a date is a folder level.
+        if word.is_empty()
+            || word.chars().any(|character| character.is_ascii_digit())
+            || rules.drop.contains(&word)
+            || root == category
+            || repeated
+            || (checked && !context.vocabulary.is_empty() && !context.vocabulary.contains(&root))
+        {
+            return false;
+        }
+        words.push(word);
+        stems.push(root);
+        true
+    };
+    let split = |text: &str| -> Vec<String> {
+        text.split_whitespace()
+            .flat_map(|word| if rules.hyphenated.contains(&word.to_lowercase()) { vec![word.to_owned()] } else { word.split('-').map(str::to_owned).collect() })
+            .collect()
+    };
     for slot in slots {
-        // The first part of the slot that has a word left once the dropped words are out; else the next part.
-        let usable = |text: &&String| text.split_whitespace().any(|word| !rules.drop.contains(&word.to_lowercase()));
-        let Some(text) = slot.iter().find_map(|part| parts.get(part).filter(usable)) else { continue };
-        for word in text.split_whitespace() {
-            let word = word.to_lowercase();
-            let word = if rules.hyphenated.contains(&word) { word } else { word.replace('-', "_") };
-            let word: String = word.chars().filter(|character| character.is_alphanumeric() || *character == '_' || *character == '-').collect();
-            // No digits in a name: a number only ever tells a stack's members apart, and a date is a folder level.
-            if word.is_empty() || word.chars().any(|character| character.is_ascii_digit()) || rules.drop.contains(&word) || words.contains(&word) {
-                continue;
+        for part in slot {
+            let Some(text) = parts.get(part) else { continue };
+            let checked = !crate::declaration::FACT_PARTS.contains(&part.as_str());
+            let limit = if context.free_text.contains(part) { rules.max_words } else { rules.part_words };
+            let mut taken = 0;
+            for word in split(text) {
+                if taken == limit {
+                    break;
+                }
+                if take(&word, checked, &mut words) {
+                    taken += 1;
+                }
             }
-            words.push(word);
+            if taken > 0 {
+                break; // the slot is filled; else its next part is tried
+            }
+        }
+    }
+    for keyword in context.keywords.clone() {
+        if words.len() >= rules.least_words.min(rules.max_words) {
+            break;
+        }
+        for word in split(&keyword) {
+            if words.len() < rules.least_words {
+                take(&word, true, &mut words);
+            }
         }
     }
     words.truncate(rules.max_words);
@@ -191,7 +309,7 @@ fn schema(fields: &BTreeMap<String, FieldKind>, categories: &[String]) -> Value 
             let rule = match kind {
                 FieldKind::Text => json!({"type":"string","maxLength":240}),
                 FieldKind::Word => json!({"type":"string","pattern":"^[a-z]{2,20}$"}),
-                FieldKind::Words => json!({"type":"array","minItems":1,"maxItems":2,"items":{"type":"string","pattern":"^[a-z]{2,20}$"}}),
+                FieldKind::Words => json!({"type":"string","pattern":"^[a-z]{2,20}( [a-z]{2,20})?$"}),
                 FieldKind::Phrases => json!({"type":"array","minItems":3,"maxItems":8,"items":{"type":"string","maxLength":30}}),
                 FieldKind::Count => json!({"type":"integer","minimum":0,"maximum":99}),
                 FieldKind::Category => json!({"type":"string","enum": categories}),
@@ -269,8 +387,13 @@ pub fn check(response: &Value, profile: &Resolved, categories: &[String]) -> (Re
             let fits = match kind {
                 FieldKind::Text => value.as_str().is_some_and(|text| !text.trim().is_empty() && text.len() <= 240),
                 FieldKind::Word => value.as_str().is_some_and(word),
-                // Name words: never a word that says nothing (photo, image, unknown, ...).
-                FieldKind::Words => items().is_some_and(|items| (1..=2).contains(&items.len()) && items.iter().all(|item| word(item) && !DENIED.contains(&item.as_str()))),
+                // Name words, one or two plain words separated by a space (a list, as older answers have it, too);
+                // never a word that says nothing (photo, image, unknown, ...).
+                FieldKind::Words => value
+                    .as_str()
+                    .map(|text| text.split(' ').map(str::to_owned).collect::<Vec<_>>())
+                    .or_else(items)
+                    .is_some_and(|items| (1..=2).contains(&items.len()) && items.iter().all(|item| word(item) && !DENIED.contains(&item.as_str()))),
                 FieldKind::Phrases => items().is_some_and(|items| (3..=8).contains(&items.len()) && items.iter().all(|item| !item.is_empty() && item.len() <= 30)),
                 FieldKind::Count => value.as_u64().is_some_and(|count| count <= 99),
                 FieldKind::Category => value.as_str().is_some_and(|text| categories.iter().any(|category| category == text)),
@@ -611,14 +734,14 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             };
             if let Some(verdict) = verdict {
                 item.classifier = Some((verdict.category.clone(), verdict.probability));
-                if !verdict.settled {
-                    // Never guessed: it waits, and the hunt lists it.
-                    item.status = "needs-classifier".to_owned();
+                let Some(settled) = crate::classify::settles(&verdict, declaration, crate::keep::received(declaration, &library, &asset.id)) else {
+                    // Never guessed, and a received picture never among our own: it waits, and the hunt lists it.
+                    item.status = if verdict.settled { "received-no-place" } else { "needs-classifier" }.to_owned();
                     item.category = "unsettled".to_owned();
                     run.items.push(item);
                     continue;
-                }
-                category = verdict.category.clone();
+                };
+                category = settled;
                 category_p = Some(verdict.probability);
                 item.category = category.clone();
                 if mode == Mode::Apply {
@@ -704,7 +827,7 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                     record.parts = parts_of(&answer, &facts, &[], &settings.names);
-                    record.name = compose(&record.parts, &profile.name, &settings.names);
+                    record.name = compose(&record.parts, &profile.name, &settings.names, &Context::of(Some(&answer), &profile.fields, &record.category));
                     record.answer = Some(answer);
                     record.status = "ok".to_owned();
                     break 'endpoints;
@@ -782,7 +905,7 @@ pub async fn recompose(client: &immich_api::Client, declaration: &Declaration, s
         let Ok(entry) = client.asset_metadata_entry(&id, METADATA_KEY).await else { continue };
         let Ok(mut record) = serde_json::from_value::<Record>(entry.value) else { continue };
         let profile = resolve(&settings.profile(&record.category), &settings.language);
-        let new = compose(&record.parts, &profile.name, &settings.names);
+        let new = compose(&record.parts, &profile.name, &settings.names, &Context::of(record.answer.as_ref(), &profile.fields, &record.category));
         if new != record.name {
             changed.push(Renamed { id: id.clone(), old: record.name.clone(), new: new.clone() });
             if apply {
@@ -879,39 +1002,76 @@ mod tests {
         let (checked, _) = check(&response(answer, 40, Some(5.0)), &screens, &declaration.describe.categories);
         let checked = checked.unwrap();
         let parts = parts_of(&checked, &facts(""), &[], &declaration.describe.names);
-        assert_eq!(compose(&parts, &screens.name, &declaration.describe.names).as_deref(), Some("signal_chat"));
+        assert_eq!(compose(&parts, &screens.name, &declaration.describe.names, &Context::of(Some(&checked), &screens.fields, "screenshots")).as_deref(), Some("signal_chat"));
         assert_eq!(render(&screens.description, &checked), "A chat about dinner plans.");
         assert!(check(&response(&answer.replace("\"chat\",", "\"letter\","), 40, None), &screens, &declaration.describe.categories).0.is_err(), "outside the closed list");
     }
 
     #[test]
     fn names_are_composed_from_stored_parts_by_declared_rules() {
+        let none = Context::default();
         let rules = NameRules { hyphenated: vec!["t-shirt".into()], ..NameRules::default() };
-        let parts: BTreeMap<String, String> = [
-            ("city", city_part("Bad Vilbel", &rules)),
-            ("event", "dinner".to_owned()),
-            ("subject", "milky-way t-shirt".to_owned()),
-            ("setting", "indoor".to_owned()),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value))
-        .collect();
+        let map = |items: &[(&str, &str)]| items.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect::<BTreeMap<String, String>>();
+        let parts = map(&[("city", &city_part("Bad Vilbel", &rules)), ("event", "dinner"), ("subject", "milky-way t-shirt"), ("setting", "indoor")]);
         let photos = vec![vec!["people_named".to_owned()], vec!["city".to_owned(), "setting".to_owned()], vec!["event".to_owned(), "subject".to_owned()]];
-        assert_eq!(compose(&parts, &photos, &rules).as_deref(), Some("bad_vilbel_dinner"), "place before subject; nobody named, so nobody");
+        assert_eq!(compose(&parts, &photos, &rules, &none).as_deref(), Some("bad_vilbel_dinner"), "place before subject; nobody named, so nobody");
         let mut named = parts.clone();
         named.insert("people_named".into(), "anna".into());
-        assert_eq!(compose(&named, &photos, &rules).as_deref(), Some("anna_bad_vilbel_dinner"), "a named person leads, by recomposition");
+        assert_eq!(compose(&named, &photos, &rules, &none).as_deref(), Some("anna_bad_vilbel_dinner"), "a named person leads, by recomposition");
         let subject = vec![vec!["subject".to_owned()], vec!["setting".to_owned()]];
-        assert_eq!(compose(&parts, &subject, &rules).as_deref(), Some("milky_way_t-shirt"), "hyphen to _ unless declared; indoor dropped");
+        assert_eq!(compose(&parts, &subject, &rules, &none).as_deref(), Some("milky_way"), "a hyphen splits words; two words a part");
+        assert_eq!(compose(&map(&[("subject", "t-shirt print")]), &subject, &rules, &none).as_deref(), Some("t-shirt_print"), "unless the word is declared hyphenated");
         assert_eq!(city_part("Frankfurt am Main", &rules), "frankfurt");
-        let chat: BTreeMap<String, String> = [("source".to_owned(), "WhatsApp".to_owned()), ("partner".to_owned(), "Anna".to_owned())].into_iter().collect();
-        assert_eq!(compose(&chat, &[vec!["source".into()], vec!["partner".into()]], &rules).as_deref(), Some("whatsapp_anna"));
-        assert_eq!(compose(&BTreeMap::new(), &photos, &rules), None);
-        let vague: BTreeMap<String, String> =
-            [("setting", "indoor"), ("event", "unknown"), ("subject", "food can")].into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect();
-        assert_eq!(compose(&vague, &photos, &rules).as_deref(), Some("food_can"), "a part with only dropped words falls through to the next");
-        let printed: BTreeMap<String, String> = [("occasion".to_owned(), "Sommerfest 2026".to_owned()), ("type".to_owned(), "poster".to_owned())].into_iter().collect();
-        assert_eq!(compose(&printed, &[vec!["occasion".into()], vec!["type".into()]], &rules).as_deref(), Some("sommerfest_poster"), "no digits in a name");
+        let chat = map(&[("source", "WhatsApp"), ("partner", "Anna")]);
+        assert_eq!(compose(&chat, &[vec!["source".into()], vec!["partner".into()]], &rules, &none).as_deref(), Some("whatsapp_anna"));
+        assert_eq!(compose(&BTreeMap::new(), &photos, &rules, &none), None);
+        let vague = map(&[("setting", "indoor"), ("event", "unknown"), ("subject", "food can")]);
+        assert_eq!(compose(&vague, &photos, &rules, &none).as_deref(), Some("food_can"), "a part with only dropped words falls through to the next");
+        let printed = map(&[("occasion", "Sommerfest 2026"), ("type", "poster")]);
+        assert_eq!(compose(&printed, &[vec!["occasion".into()], vec!["type".into()]], &rules, &none).as_deref(), Some("sommerfest_poster"), "no digits in a name");
+    }
+
+    fn said(caption: &str, keywords: &[&str], category: &str, free_text: &[&str]) -> Context {
+        let mut answer = Answer::new();
+        answer.insert("caption".into(), json!(caption));
+        answer.insert("keywords".into(), json!(keywords));
+        let mut fields: BTreeMap<String, FieldKind> = [("caption".to_owned(), FieldKind::Text)].into_iter().collect();
+        fields.extend(free_text.iter().map(|name| (name.to_string(), FieldKind::Text)));
+        Context::of(Some(&answer), &fields, category)
+    }
+
+    #[test]
+    fn name_words_are_said_in_the_answer_never_glued_repeated_or_empty() {
+        let rules = NameRules::default();
+        let map = |items: &[(&str, &str)]| items.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect::<BTreeMap<String, String>>();
+        let slots = |names: &[&str]| names.iter().map(|name| vec![name.to_string()]).collect::<Vec<_>>();
+        // A part is plain words: joined by `_`, never glued.
+        let bowl = said("A glass bowl of salad on a kitchen counter.", &["salad", "glass bowl", "kitchen"], "photos", &[]);
+        assert_eq!(compose(&map(&[("setting", "kitchen"), ("subject", "glass bowl")]), &slots(&["setting", "subject"]), &rules, &bowl).as_deref(), Some("kitchen_glass_bowl"));
+        // A word the caption and keywords never say is a garbage token: dropped.
+        let keys = said("The keyboard shortcuts overlay of niri, listing important hotkeys.", &["keyboard shortcuts", "hotkeys", "window manager"], "screenshots", &[]);
+        assert_eq!(compose(&map(&[("source", "niri"), ("content", "importantianm hotkeys")]), &slots(&["source", "content"]), &rules, &keys).as_deref(), Some("niri_hotkeys"));
+        // A stem once only, across parts.
+        let none = Context::default();
+        assert_eq!(compose(&map(&[("source", "unraid"), ("content", "unraids license")]), &slots(&["source", "content"]), &rules, &none).as_deref(), Some("unraid_license"));
+        // The category's own word says nothing; a name too short is filled from the keywords.
+        let meme = said("A cat meme about Mondays.", &["cats", "mondays", "office humour"], "memes", &[]);
+        assert_eq!(compose(&map(&[("topic", "meme")]), &slots(&["topic"]), &rules, &meme).as_deref(), Some("cats_mondays"));
+        let sale = said("A shop window with a sale sign.", &["sale sign", "shop window"], "chat", &[]);
+        assert_eq!(compose(&map(&[("subject", "sale")]), &slots(&["subject"]), &rules, &sale).as_deref(), Some("sale_sign"));
+        // ASCII in names: umlauts written out, accents stripped; a printed title is not cut to two words.
+        let flyer = said("A flyer headed Wohnungen für Banker gesucht.", &["flyer", "housing"], "ephemera", &["occasion"]);
+        assert_eq!(
+            compose(&map(&[("occasion", "Wohnungen für Banker gesucht"), ("type", "flyer")]), &slots(&["occasion", "type"]), &rules, &flyer).as_deref(),
+            Some("wohnungen_fuer_banker_gesucht")
+        );
+        assert_eq!(ascii("Zürich"), "zuerich");
+        assert_eq!(ascii("Straße"), "strasse");
+        assert_eq!(ascii("café"), "cafe");
+        assert_eq!([stem("memes"), stem("boxes"), stem("cities"), stem("kittens"), stem("glass"), stem("painted")], ["meme", "box", "city", "kitten", "glass", "paint"]);
+        // The Gallery's facts are not checked against the answer.
+        let named = map(&[("people_named", "józsef"), ("subject", "glass bowl")]);
+        assert_eq!(compose(&named, &slots(&["people_named", "subject"]), &rules, &bowl).as_deref(), Some("jozsef_glass_bowl"));
     }
 
     #[test]

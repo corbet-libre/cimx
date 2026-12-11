@@ -205,18 +205,30 @@ endpoints = ["workers"]                      # where descriptions come from (und
 [describe.names]
 max_words = 4
 drop = ["unknown", "indoor", "object", "scene", "various", "photo", "image", "app"]
-hyphenated = []                              # words whose hyphen stays; any other hyphen becomes "_"
+hyphenated = []                              # words whose hyphen stays; any other hyphen splits words
 connectors = ["am", "an", "bei", "im"]       # a city is cut before one: "frankfurt am main" -> frankfurt
+part_words = 2                               # the most words one part gives (a free text part is not cut)
+least_words = 2                              # a shorter name is filled from the answer's keywords
 ```
 
 A name is composed by code from the picture's stored parts (the answer's fields, plus the Gallery's `city` and
-`people_named`): each slot of the profile's `name` takes the first of its parts that is known, the words are lowercase
-and joined by `_` (never a space), at most `max_words`. The parts are kept in the record, so `cimx names` can compose
+`people_named`): each slot of the profile's `name` takes the first of its parts that gives a word. A part is plain
+words (the model answers `glass bowl`, never `glassbowl`), at most `part_words` of them, except a free text part such
+as a printed title; the name has at most `max_words`, lowercase ASCII words joined by `_` (umlauts and `ß` written
+out, other accents stripped, in the name only: the description keeps the text as it is). A word is left out when it
+is dropped, has a digit, repeats a stem already in the name, is the category's own word, or is not said in the same
+answer's caption or keywords (the Gallery's facts are not checked): that keeps garbage tokens out without a
+dictionary. A name shorter than `least_words` is filled from the keywords. The parts are kept in the record, so `cimx names` can compose
 every name again under changed rules without a model call (a dry run lists old and new; `--apply` writes the records).
 Descriptions come from the hosted model (`workers`), under the daily meter; the credential is read from
 `CLOUDFLARE_ACCOUNT_ID` and `WORKERS_AI_TOKEN` in the environment. The picture sent is the Gallery's preview shrunk
 to 512 pixels on its long edge. A word with a digit never enters a name: a number only tells a stack's members
 apart, and a date is a folder level.
+
+A top folder declared `ours_only = true` (`photos`) takes our own pictures only: a received picture (one in a source
+album declared `ours = false`) is never placed there, whatever the classifier calls it. Such a picture is not
+described; `cimx hunt --state DIR` lists it as `received-no-place` (received, no place decided) with the classifier's
+category. Trees about the kind of picture (screenshots, memes, ephemera and the like) take received pictures.
 
 The classifier is a hosted decision model (Clef-Flash on Workers AI, under the same daily meter): one closed question
 with the declared categories as its choices, the picture (at `edge` pixels) before the facts the Gallery knows, and a

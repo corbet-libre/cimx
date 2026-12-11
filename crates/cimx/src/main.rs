@@ -267,7 +267,7 @@ fn run(cli: Cli) -> Result<()> {
             let library = runtime.block_on(read_library(&client, true))?;
             let mut layout = build(&declaration, &library);
             if let Some(state) = &state {
-                cimx::classify::mark(&mut layout.findings, &cimx::classify::verdicts(state));
+                cimx::classify::mark(&mut layout.findings, &cimx::classify::verdicts(state), &declaration, &library);
             }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&layout.findings)?);
@@ -388,7 +388,7 @@ fn status(cli: &Cli, mount: Option<&Path>, state: Option<&Path>, hunt: bool) -> 
             let declaration = Declaration::read(cli.declaration.as_deref().context("--hunt needs the declaration")?)?;
             let library = runtime.block_on(read_library(&client(cli.server.as_deref(), cli.key_file.as_deref())?, true))?;
             let mut findings = build(&declaration, &library).findings;
-            cimx::classify::mark(&mut findings, &cimx::classify::verdicts(&state));
+            cimx::classify::mark(&mut findings, &cimx::classify::verdicts(&state), &declaration, &library);
             report.hunt = Some(cimx::status::hunt_counts(&findings));
             let done = cimx::describe::described(&state);
             report.describe_pictures_waiting = Some(library.pictures.keys().filter(|id| !done.contains(*id)).count());

@@ -72,6 +72,9 @@ pub enum Finding {
     /// No top folder's tag, and the classifier was asked but is not sure enough: the best category and its
     /// probability in percent. Never guessed; a person decides, or a better question does.
     NeedsClassifier { asset_id: String, file_name: String, best: String, percent: u32 },
+    /// Received, no place decided: the classifier's category is a folder of our own pictures only (`photos`), which a
+    /// received picture never enters.
+    ReceivedNoPlace { asset_id: String, file_name: String, best: String },
     /// A level is skipped: the picture is not placed in this top folder.
     Gap { asset_id: String, file_name: String, folder: String, missing: String },
     /// In a top folder declared `complete`, a level it has no value of (and the keeper could not read from it).

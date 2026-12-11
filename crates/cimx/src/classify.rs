@@ -109,18 +109,24 @@ pub fn keep(state: &Path, verdicts: &BTreeMap<String, Verdict>) -> std::io::Resu
     crate::drive::write_durably(&verdicts_file(state), &serde_json::to_vec_pretty(verdicts).map_err(std::io::Error::other)?)
 }
 
-/// The hunt's untagged pictures the classifier was asked about and not sure of, marked as needing it.
-pub fn mark(findings: &mut [crate::layout::Finding], verdicts: &BTreeMap<String, Verdict>) {
+/// The category a verdict gives a picture: none when it is not sure, and none for a received picture whose category
+/// is a folder of our own pictures only.
+pub fn settles(verdict: &Verdict, declaration: &crate::declaration::Declaration, received: bool) -> Option<String> {
+    (verdict.settled && !(received && declaration.ours_only(&verdict.category))).then(|| verdict.category.clone())
+}
+
+/// The hunt's untagged pictures the classifier was asked about: not sure (`needs-classifier`), or received with a
+/// category only our own pictures may have (`received-no-place`).
+pub fn mark(findings: &mut [crate::layout::Finding], verdicts: &BTreeMap<String, Verdict>, declaration: &crate::declaration::Declaration, library: &crate::layout::Library) {
+    use crate::layout::Finding;
     for finding in findings.iter_mut() {
-        if let crate::layout::Finding::Untagged { asset_id, file_name } = finding {
-            if let Some(verdict) = verdicts.get(asset_id.as_str()).filter(|verdict| !verdict.settled) {
-                *finding = crate::layout::Finding::NeedsClassifier {
-                    asset_id: asset_id.clone(),
-                    file_name: file_name.clone(),
-                    best: verdict.category.clone(),
-                    percent: (verdict.probability * 100.0).round() as u32,
-                };
-            }
+        let Finding::Untagged { asset_id, file_name } = finding else { continue };
+        let Some(verdict) = verdicts.get(asset_id.as_str()) else { continue };
+        let (asset_id, file_name, best) = (asset_id.clone(), file_name.clone(), verdict.category.clone());
+        if !verdict.settled {
+            *finding = Finding::NeedsClassifier { asset_id, file_name, best, percent: (verdict.probability * 100.0).round() as u32 };
+        } else if settles(verdict, declaration, crate::keep::received(declaration, library, &asset_id)).is_none() {
+            *finding = Finding::ReceivedNoPlace { asset_id, file_name, best };
         }
     }
 }
@@ -171,14 +177,41 @@ mod tests {
     }
 
     #[test]
-    fn the_hunt_lists_an_unsure_picture_as_needing_the_classifier() {
-        use crate::layout::Finding;
-        let (unsure, _) = check(&response(json!({"photos": 0.45, "screenshots": 0.35, "memes": 0.2}), 480), &classifier());
-        let verdicts: BTreeMap<String, Verdict> = [("a".to_owned(), unsure.unwrap())].into_iter().collect();
-        let mut findings = vec![Finding::Untagged { asset_id: "a".into(), file_name: "a.jpg".into() }, Finding::Untagged { asset_id: "b".into(), file_name: "b.jpg".into() }];
-        mark(&mut findings, &verdicts);
+    fn the_hunt_lists_unsure_pictures_and_received_ones_never_placed_among_ours() {
+        use crate::layout::{AlbumInfo, Finding, Library};
+        let declaration = crate::declaration::Declaration::parse(
+            "[[folders]]\nname = \"photos\"\nours_only = true\n[[folders]]\nname = \"screenshots\"\n[[folders]]\nname = \"memes\"\n\
+             [[source_albums]]\nalbum = \"Recently Saved\"\nours = false\n",
+        )
+        .unwrap();
+        let library = Library {
+            albums: vec![AlbumInfo { id: "s".into(), name: "Recently Saved".into(), created_at: chrono::Utc::now(), foreign_owner: None, asset_ids: vec!["c".into(), "d".into()] }],
+            ..Library::default()
+        };
+        let verdict = |probabilities: Value| check(&response(probabilities, 480), &classifier()).0.unwrap();
+        let photo = verdict(json!({"photos": 0.9, "screenshots": 0.05, "memes": 0.05}));
+        let meme = verdict(json!({"photos": 0.1, "screenshots": 0.05, "memes": 0.85}));
+        let verdicts: BTreeMap<String, Verdict> = [
+            ("a".to_owned(), verdict(json!({"photos": 0.45, "screenshots": 0.35, "memes": 0.2}))),
+            ("c".to_owned(), photo.clone()),
+            ("d".to_owned(), meme.clone()),
+            ("e".to_owned(), photo.clone()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(settles(&photo, &declaration, true), None, "received: never among our own photos");
+        assert_eq!(settles(&photo, &declaration, false).as_deref(), Some("photos"));
+        assert_eq!(settles(&meme, &declaration, true).as_deref(), Some("memes"), "a tree about the kind takes received pictures");
+        let untagged = |id: &str| Finding::Untagged { asset_id: id.into(), file_name: format!("{id}.jpg") };
+        let mut findings = vec![untagged("a"), untagged("b"), untagged("c"), untagged("d"), untagged("e")];
+        mark(&mut findings, &verdicts, &declaration, &library);
         assert_eq!(findings[0], Finding::NeedsClassifier { asset_id: "a".into(), file_name: "a.jpg".into(), best: "photos".into(), percent: 45 });
         assert!(matches!(findings[1], Finding::Untagged { .. }), "not asked yet");
+        assert_eq!(findings[2], Finding::ReceivedNoPlace { asset_id: "c".into(), file_name: "c.jpg".into(), best: "photos".into() });
+        assert!(matches!(findings[3], Finding::Untagged { .. }), "settled, its tag still to come");
+        assert!(matches!(findings[4], Finding::Untagged { .. }), "ours: settled as a photo");
+        let wrong = "[[folders]]\nname = \"photos\"\nours_only = true\n[[source_albums]]\nalbum = \"X\"\ncategory = \"photos\"\nours = false\n";
+        assert!(crate::declaration::Declaration::parse(wrong).is_err(), "a received source cannot point at our own folder");
     }
 
     #[test]
