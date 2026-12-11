@@ -206,6 +206,8 @@ async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
     let library = read_library(&client, false).await.unwrap();
     let [first, second, third]: [String; 3] = ids(&library).try_into().unwrap();
 
+    // The drive acts on the layout it shows: read it whole first (a visit waits only a moment for a read).
+    assert!(drive.read_now().await);
     // `pics` deletes the picture: to the trash, shown nowhere.
     drive.remove(&pics_only, &third).await.unwrap();
     // `shots` deletes by tag: the second stays in `pics`.
@@ -229,6 +231,7 @@ async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
 
     // Taking the folder away: the first shows nowhere else, so it goes to the trash with its tags.
     let drive = Drive::new(renamed.clone(), client.clone(), &state).unwrap();
+    assert!(drive.read_now().await);
     drive.remove_folder(&[shots_key.clone(), tag_key(&three)]).await.unwrap();
     cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
     let library = read_library(&client, false).await.unwrap();
@@ -583,8 +586,7 @@ async fn saving_over_a_picture_makes_a_new_version_that_carries_its_items_and_tr
     // Saved again under the same name, new bytes: a new version (by the name the layout holds), in a folder that
     // refuses duplicates. The album is placed in the device folder, so the picture shows inside the album's folder.
     let in_album = [deep.clone(), vec![format!("a:{}", album.id)]].concat();
-    drive.forget();
-    let _ = drive.list(&in_album).await;
+    assert!(drive.read_now().await);
     assert_eq!(drive.store(&in_album, &unique_png(&format!("{run}-v2")), &name, modified).await, Ok(Stored::Placed));
     settle(&client).await;
     let versions = named(&client, &name).await;
@@ -604,8 +606,7 @@ async fn saving_over_a_picture_makes_a_new_version_that_carries_its_items_and_tr
     // The same bytes saved again change nothing.
     let same = std::env::temp_dir().join(format!("cimx-contract-same-{run}.png"));
     client.download_original(&second, &same).await.unwrap();
-    drive.forget();
-    let _ = drive.list(&in_album).await;
+    assert!(drive.read_now().await);
     assert_eq!(drive.store(&in_album, &same, &name, modified).await, Ok(Stored::Placed));
     assert_eq!(named(&client, &name).await, std::slice::from_ref(&second));
 
@@ -774,7 +775,7 @@ async fn the_library_last_read_is_kept_for_a_restart_while_the_server_cannot_be_
     settle(&client).await;
 
     // A read of the library keeps it in the state folder.
-    drive.forget();
+    assert!(drive.read_now().await);
     let listed = drive.list(&deep).await.unwrap();
     assert!(listed.assets.iter().any(|asset| asset.original_file_name == name), "the picture is listed");
     assert!(state.join("layout-cache.json").is_file());
@@ -863,4 +864,153 @@ async fn the_retirement_proof_finds_what_the_gallery_lacks_by_checksum() {
     client.delete_assets(std::slice::from_ref(&id), false).await.unwrap();
     let trashed = cimx::retire::prove(&client, &folder).await.unwrap();
     assert_eq!(trashed.trashed, [folder.join("old/another name.png")], "in the trash only: not kept");
+}
+
+/// Upload a new picture named `name` and give it these tags, made where the server lacks them; its id.
+async fn tagged_picture(client: &Client, run: &str, name: &str, tags: &[&String]) -> String {
+    let id = match client.upload_asset(&unique_png(&format!("{run}-{name}")), name, chrono::Utc::now(), chrono::Utc::now()).await.unwrap() {
+        UploadOutcome::Created(id) => id,
+        other => panic!("a new picture expected, got {other:?}"),
+    };
+    let values: Vec<String> = tags.iter().map(|tag| tag.to_string()).collect();
+    let ids: Vec<String> = client.upsert_tags(&values).await.unwrap().into_iter().map(|tag| tag.id).collect();
+    client.tag_assets_with(&ids, std::slice::from_ref(&id)).await.unwrap();
+    settle(client).await;
+    id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_declared_folder_whose_tag_is_missing_lists_empty_and_its_first_file_makes_the_tag() {
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    // A Gallery before `cimx apply`: one top folder's tags exist and hold a picture; another lacks its own tag but has
+    // its level's; a third lacks its tag and declares a kind without values.
+    let (kept, partial, lacking, app) = (format!("cxhas{run}"), format!("cxpart{run}"), format!("cxlacks{run}"), format!("cxapp{run}"));
+    let declaration = Declaration::parse(&format!(
+        "[kinds.app]\ntags = [\"{app}\"]\n[kinds.field]\ntags = []\n\
+         [[folders]]\nname = \"{kept}\"\nlevels = [\"app\"]\ncomplete = true\n\
+         [[folders]]\nname = \"{partial}\"\nlevels = [\"app\"]\n\
+         [[folders]]\nname = \"{lacking}\"\nlevels = [\"field\"]\n"
+    ))
+    .unwrap();
+    let name = format!("has-{run}.png");
+    let picture = tagged_picture(&client, &run, &name, &[&kept, &app]).await;
+    let state = std::env::temp_dir().join(format!("cimx-contract-lacking-{run}"));
+    let drive = Drive::new(declaration.clone(), client.clone(), &state).unwrap();
+    let [kept_key, partial_key, lacking_key]: [String; 3] = declaration.folders.iter().map(top_key).collect::<Vec<_>>().try_into().unwrap();
+
+    // Every declared folder lists, whether its tag exists or not: before the library is read, and after.
+    let root = drive.list(&[]).await.unwrap();
+    assert_eq!(root.folders.len(), 3);
+    for folder in &root.folders {
+        drive.list(std::slice::from_ref(&folder.key)).await.unwrap_or_else(|error| panic!("{} before the read: {error}", folder.name));
+    }
+    assert!(drive.read_now().await);
+    for folder in &root.folders {
+        drive.list(std::slice::from_ref(&folder.key)).await.unwrap_or_else(|error| panic!("{} after the read: {error}", folder.name));
+    }
+    let in_kept = drive.list(&[kept_key.clone(), tag_key(&app)]).await.unwrap();
+    assert_eq!(in_kept.assets.iter().map(|asset| asset.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&picture));
+    let in_partial = drive.list(&[partial_key.clone(), tag_key(&app)]).await.unwrap();
+    assert!(in_partial.assets.is_empty(), "the level's tag exists, the folder's does not: empty");
+    let in_lacking = drive.list(std::slice::from_ref(&lacking_key)).await.unwrap();
+    assert!(in_lacking.assets.is_empty() && in_lacking.folders.is_empty());
+    assert!(!client.tags().await.unwrap().iter().any(|tag| tag.value == lacking), "listing makes no tag");
+
+    // The first file saved into it makes the tag, and shows there.
+    let saved = format!("first-{run}.png");
+    assert_eq!(drive.store(std::slice::from_ref(&lacking_key), &unique_png(&format!("{run}-lacking")), &saved, chrono::Utc::now()).await, Ok(Stored::Placed));
+    assert!(client.tags().await.unwrap().iter().any(|tag| tag.value == lacking), "the first file made the tag");
+    settle(&client).await;
+    assert!(drive.read_now().await);
+    let in_lacking = drive.list(std::slice::from_ref(&lacking_key)).await.unwrap();
+    assert!(in_lacking.assets.iter().any(|asset| asset.original_file_name == saved));
+
+    for tag in client.tags().await.unwrap().into_iter().filter(|tag| [&kept, &partial, &lacking, &app].contains(&&tag.value)) {
+        client.delete_tag(&tag.id).await.unwrap();
+    }
+}
+
+/// A proxy to the server that holds an answer back by `delay` whenever the server has been quiet a moment, so every
+/// read of the library takes longer than a visit waits, as a Gallery far away reading a large library does.
+async fn slow_proxy(delay: std::time::Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let url = env("IMMICH_URL");
+    let upstream = url.trim_start_matches("http://").trim_end_matches('/').to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((caller, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else { return };
+                let (mut caller_reads, mut caller_writes) = caller.into_split();
+                let (mut server_reads, mut server_writes) = server.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut caller_reads, &mut server_writes).await;
+                });
+                let mut buffer = vec![0u8; 64 * 1024];
+                let mut last: Option<std::time::Instant> = None;
+                while let Ok(count) = server_reads.read(&mut buffer).await {
+                    if count == 0 {
+                        break;
+                    }
+                    if last.is_none_or(|at| at.elapsed() > std::time::Duration::from_millis(200)) {
+                        tokio::time::sleep(delay).await;
+                    }
+                    if caller_writes.write_all(&buffer[..count]).await.is_err() {
+                        break;
+                    }
+                    last = Some(std::time::Instant::now());
+                }
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_slow_server_never_makes_a_visit_an_error_and_the_read_shows_when_it_lands() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let (top, device) = (format!("cxslow{run}"), format!("cxslowdev{run}"));
+    let declaration = Declaration::parse(&format!("[kinds.device]\ntags = [\"{device}\"]\n[[folders]]\nname = \"{top}\"\nlevels = [\"device\"]\n")).unwrap();
+    let name = format!("slow-{run}.png");
+    let picture = tagged_picture(&client, &run, &name, &[&top, &device]).await;
+    let slow = Client::new(&slow_proxy(Duration::from_secs(4)).await, Some(Credential::ApiKey(env("IMMICH_API_KEY_FULL"))), "cimx/contract-tests").unwrap();
+    let state = std::env::temp_dir().join(format!("cimx-contract-slow-{run}"));
+    let drive = Drive::new(declaration.clone(), slow, &state).unwrap();
+    let laid_out = Arc::new(AtomicUsize::new(0));
+    let told = laid_out.clone();
+    drive.when_laid_out(Arc::new(move || {
+        told.fetch_add(1, Ordering::SeqCst);
+    }));
+    let deep = vec![top_key(&declaration.folders[0]), tag_key(&device)];
+
+    // Nothing read yet, the server slow: the folders answer within moments, empty, and no visit is an error.
+    for path in [vec![top_key(&declaration.folders[0])], deep.clone()] {
+        let started = Instant::now();
+        let listing = drive.list(&path).await.unwrap();
+        assert!(listing.assets.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(3), "{path:?} took {:?}", started.elapsed());
+    }
+    // The read goes on in the background; when it lands the mount is told, and the next visit shows the picture at once.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while laid_out.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the read never landed");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let started = Instant::now();
+    let listing = drive.list(&deep).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1), "a fresh layout answers at once: {:?}", started.elapsed());
+    assert!(listing.assets.iter().any(|asset| asset.id == picture), "the picture shows once the read landed");
+
+    for tag in client.tags().await.unwrap().into_iter().filter(|tag| [&top, &device].contains(&&tag.value)) {
+        client.delete_tag(&tag.id).await.unwrap();
+    }
 }

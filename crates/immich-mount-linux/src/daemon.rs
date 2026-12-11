@@ -188,6 +188,15 @@ where
         Some(extension) => tree.with_extension(extension),
         None => tree,
     });
+    // A layout the extension makes by itself (a read that ended after a visit) replaces the listings it answered.
+    if let Some(extension) = tree.extension() {
+        let laid_out = Arc::downgrade(&tree);
+        extension.when_laid_out(Arc::new(move || {
+            if let Some(tree) = laid_out.upgrade() {
+                tree.forget_extension_listings();
+            }
+        }));
+    }
     let content_directory = account_cache.join("content");
     let seeder = Seeder::new(Arc::new(source.clone()), thumbnail_directory, account_cache, sharp_thumbnails)
         .map_err(|error| prepare_error(account_cache, error.to_string()))?;

@@ -348,6 +348,14 @@ impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
         }
     }
 
+    /// Forget the listings an extension laid out, without telling it: it told us, having laid out a newer library.
+    pub fn forget_extension_listings(&self) {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let is_extension = |node: &NodeKey| matches!(node, NodeKey::Extension(_));
+        self.listings.lock().expect("listing cache lock").retain(|node, _| !is_extension(node));
+        self.base_assets.lock().expect("base asset lock").retain(|node, _| !is_extension(node));
+    }
+
     /// Forget every listing of the timeline (Photos, its years, months and days), after an upload whose month is not
     /// known yet.
     pub fn forget_timeline(&self) {
@@ -882,6 +890,9 @@ pub trait TreeExtension: Send + Sync {
     fn list<'a>(&'a self, path: &'a [String]) -> futures_util::future::BoxFuture<'a, Result<ExtensionListing, SourceError>>;
     /// Forget what was read from the library, because it changed.
     fn forget(&self);
+    /// Hand the extension what to call when it has laid out a newer library by itself (a read that ended after a
+    /// visit was answered from an older layout), so the listings answered from the older one are dropped.
+    fn when_laid_out(&self, _laid_out: std::sync::Arc<dyn Fn() + Send + Sync>) {}
     /// Whether a file saved under the name of a picture in the folder at `path` is a new version of that picture (the
     /// extension carries the old one's items over in `store`), rather than a name already taken.
     fn replaces(&self, _path: &[String]) -> bool {
@@ -1126,6 +1137,20 @@ mod tests {
         assert_eq!(NodeKey::from_storage_key(&file.node.storage_key()), Some(file.node.clone()));
         assert_eq!(tree.apply_changes(&LibraryChanges { albums: vec!["any".into()], ..Default::default() }), 1);
         assert_eq!(extension.forgotten.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_layout_the_extension_made_by_itself_drops_its_listings_without_telling_it() {
+        let extension = Arc::new(OneFolder { forgotten: Default::default() });
+        let tree = tree(FakeLibrary::default(), Config::from_toml("").unwrap()).with_extension(extension.clone());
+        let top = NodeKey::Extension(vec!["top".into()]);
+        tree.list(&NodeKey::Root).await.unwrap();
+        tree.list(&top).await.unwrap();
+        assert!(tree.fresh_listing(&top).is_some());
+        tree.forget_extension_listings();
+        assert!(tree.fresh_listing(&top).is_none(), "the folder is listed again on its next visit");
+        assert!(tree.fresh_listing(&NodeKey::Root).is_some(), "the root comes from the declaration, not the library");
+        assert_eq!(extension.forgotten.load(std::sync::atomic::Ordering::SeqCst), 0, "the extension, which told us, is not told back");
     }
 
     #[test]

@@ -721,6 +721,10 @@ macOS edition"). Where Finder's way differs:
 | Server busy (408, 429, 5xx) | Retried within the deadline, then the cached listing if any, else `EIO` | Backs off, honouring `Retry-After` |
 | Size mismatch, or a range past the end | `EIO` for that read | The folder it was read from is listed again on its next visit, with the new size |
 
+Every listing that fails, and every write, move or delete an extension refuses, is logged with its reason: a program
+sees only the error number. With a layout file, a slow server is not an error: the drive answers from the layout it
+holds while it reads the library in the background (README, "Reading the library").
+
 ## The non-affiliation notice
 
 Shown in the README, the app's About dialog, the AppStream metadata and every package description:

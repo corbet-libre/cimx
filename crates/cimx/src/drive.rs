@@ -1,8 +1,12 @@
 //! The mount's side: the declared tree as the root of the drive.
 //!
 //! Reading: the library is read whole and laid out at once, then kept for a freshness window; folder visits in that
-//! time cost no request. A change the mount's poll sees, or the window running out, makes the next visit read it
-//! again. The root's folders come from the declaration alone, so the root opens without the server.
+//! time cost no request. A change the mount's poll sees, or the window running out, makes the next visit start a read
+//! in the background (one at a time) and wait a moment for it ([`LISTING_WAIT`]); past that the layout held answers,
+//! however old, or with none the declared folders, empty, so a visit never waits on the whole library. A read that
+//! ends later tells the mount, which drops the listings it answered from the older layout. The root's folders come
+//! from the declaration alone, so the root opens without the server. A declared folder whose tag Immich does not have
+//! yet is empty and takes files: the tag is made with the first one saved there (or by `cimx apply`).
 //!
 //! Writing: a file put into a folder is uploaded and gets exactly that folder's tags (fewer levels, fewer tags); in an
 //! album folder it also joins the album. A duplicate gets the tags, or is refused, as the top folder declares. A folder
@@ -20,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -46,12 +50,24 @@ const METADATA_WAIT: Duration = Duration::from_secs(120);
 /// How long a read library is laid out from before it is read again.
 const FRESHNESS: Duration = Duration::from_secs(10 * 60);
 
+/// How long a folder visit that starts a read of the library waits for it before the layout held answers. Reading a
+/// large library from afar takes longer than a program waits for a folder (the mount gives a listing 10 s), so the
+/// read goes on in the background and the next visit shows what it brought.
+const LISTING_WAIT: Duration = Duration::from_secs(2);
+
+/// A read taking longer than this is logged at `info`, with its size.
+const SLOW_READ: Duration = Duration::from_secs(5);
+
+/// A change made to the held library in place (after a write), kept while a read runs and replayed onto what it
+/// brings, which may have been read before the change. Every change can be applied twice to the same effect.
+type Change = Arc<dyn Fn(&mut Library) + Send + Sync>;
+
 /// The extension the mount's tree is given for `layout.file`; `state` holds the empty albums and the outbox.
 pub fn extension(declaration_file: &Path, client: Client, state: &Path, renamer: Option<String>) -> anyhow::Result<Arc<dyn TreeExtension>> {
     let declaration = Declaration::read(declaration_file)?;
-    let mut drive = Drive::new(declaration, client, state)?;
-    if let Some(inner) = Arc::get_mut(&mut drive.inner) {
-        inner.renamer = renamer.filter(|address| !address.is_empty());
+    let drive = Drive::new(declaration, client, state)?;
+    if let Some(address) = renamer.filter(|address| !address.is_empty()) {
+        let _ = drive.inner.renamer.set(address);
     }
     Ok(Arc::new(drive))
 }
@@ -61,6 +77,12 @@ pub fn extension(declaration_file: &Path, client: Client, state: &Path, renamer:
 struct Built {
     library: Library,
     layout: Layout,
+}
+
+/// The layout held, and when it was read: `None` when it came from disk or is known to be out of date.
+struct Held {
+    built: Arc<Built>,
+    read_at: Option<Instant>,
 }
 
 /// An album made in the tree, empty so far, by the folder it was made in.
@@ -93,11 +115,23 @@ struct Inner {
     state: PathBuf,
     client: Client,
     /// The helper that renames pictures for real (`layout.renamer`); without it a new file name is refused.
-    renamer: Option<String>,
+    renamer: OnceLock<String>,
     uploader: ImmichSource,
-    built: Mutex<Option<(Instant, Arc<Built>)>>,
-    /// One read of the library at a time; visits during it wait for it.
-    reading: tokio::sync::Mutex<()>,
+    /// The layout that answers: the library last read, from the server in this run or else from `layout-cache.json`,
+    /// with the changes made since.
+    built: Mutex<Option<Held>>,
+    /// Whether a read of the library runs now; there is never more than one.
+    reading: AtomicBool,
+    /// Set when what was read went out of date while a read ran: what it brings is out of date at once.
+    read_again: AtomicBool,
+    /// Counts the reads that ended, well or not, so a visit can wait a moment for the one it started.
+    reads: tokio::sync::watch::Sender<u64>,
+    /// The changes made to the held library while a read runs, replayed onto what it brings.
+    during_read: Mutex<Option<Vec<Change>>>,
+    /// Told when a read brought a newer layout, so the mount drops the listings it answered from the older one.
+    laid_out: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// The drive itself, for the read it starts in the background.
+    me: Weak<Inner>,
     pending_file: PathBuf,
     pending: Mutex<Vec<PendingAlbum>>,
     /// Albums made from pending ones in this run, by parent path and name, so later files join them.
@@ -113,11 +147,8 @@ struct Inner {
     draining: tokio::sync::Mutex<()>,
     /// Where the library last read is kept on disk (`layout-cache.json`).
     layout_cache: PathBuf,
-    /// The library last read, from the server in this run or else from `layout-cache.json`: the layout that answers
-    /// while the server cannot be reached and nothing newer is held.
-    last_read: Mutex<Option<Arc<Built>>>,
     /// The folder of the files that were not uploaded, as `cimx status` counts them.
-    not_uploaded: PathBuf,
+    not_uploaded: Mutex<PathBuf>,
     /// One writer of `cimx.prom` at a time, so the file is always the latest state.
     prom: Mutex<()>,
 }
@@ -128,16 +159,21 @@ impl Drive {
         std::fs::create_dir_all(outbox.join("failed"))?;
         let pending_file = state.join("pending-albums.json");
         let pending = std::fs::read(&pending_file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        let inner = Arc::new(Inner {
+        let inner = Arc::new_cyclic(|me| Inner {
             uploader: ImmichSource::new(client.clone()),
             effective: Mutex::new(Arc::new(declaration.clone())),
             known: Mutex::new(std::fs::read(state.join("tag-ids.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()),
             state: state.to_path_buf(),
             declared: declaration,
             client,
-            renamer: None,
+            renamer: OnceLock::new(),
             built: Mutex::new(None),
-            reading: tokio::sync::Mutex::new(()),
+            reading: AtomicBool::new(false),
+            read_again: AtomicBool::new(false),
+            reads: tokio::sync::watch::Sender::new(0),
+            during_read: Mutex::new(None),
+            laid_out: Mutex::new(None),
+            me: me.clone(),
             pending_file,
             pending: Mutex::new(pending),
             made: Mutex::new(HashMap::new()),
@@ -148,8 +184,7 @@ impl Drive {
             online: AtomicBool::new(true),
             draining: tokio::sync::Mutex::new(()),
             layout_cache: state.join("layout-cache.json"),
-            last_read: Mutex::new(None),
-            not_uploaded: crate::status::data_directory().join("not-uploaded"),
+            not_uploaded: Mutex::new(crate::status::data_directory().join("not-uploaded")),
             prom: Mutex::new(()),
         });
         inner.restore_layout();
@@ -160,12 +195,49 @@ impl Drive {
     #[cfg(test)]
     fn hold(&self, library: Library) {
         let layout = build(&self.inner.declaration(), &library);
-        *self.inner.built.lock().expect("layout lock") = Some((Instant::now(), Arc::new(Built { library, layout })));
+        *self.inner.built.lock().expect("layout lock") = Some(Held { built: Arc::new(Built { library, layout }), read_at: Some(Instant::now()) });
+    }
+
+    /// Read the library now and wait for it, however long it takes (a visit waits [`LISTING_WAIT`] at most). Whether
+    /// the layout held is fresh afterwards: false when the read failed.
+    pub async fn read_now(&self) -> bool {
+        self.inner.out_of_date();
+        loop {
+            let mut ended = self.inner.reads.subscribe();
+            let seen = *ended.borrow_and_update();
+            let started = self.inner.start_read();
+            if !started && !self.inner.reading.load(Ordering::SeqCst) {
+                return false; // no runtime to read in
+            }
+            let _ = ended.wait_for(|count| *count != seen).await;
+            // A read that was running already may have begun before this call: then another is read.
+            if started {
+                return self.inner.fresh().is_some();
+            }
+        }
     }
 
     /// Send what waits in the outbox; stops at the first file the server cannot be reached for.
     pub async fn drain(&self) -> usize {
         self.inner.drain().await
+    }
+}
+
+/// A change that takes the picture out of the album.
+fn without_member(album_id: &str, asset_id: &str) -> impl Fn(&mut Library) + Send + Sync + 'static {
+    let (album_id, asset_id) = (album_id.to_owned(), asset_id.to_owned());
+    move |library| library.albums.iter_mut().filter(|album| album.id == album_id).for_each(|album| album.asset_ids.retain(|id| *id != asset_id))
+}
+
+/// A change that puts the picture into the album, once.
+fn with_member(album_id: &str, asset_id: &str) -> impl Fn(&mut Library) + Send + Sync + 'static {
+    let (album_id, asset_id) = (album_id.to_owned(), asset_id.to_owned());
+    move |library| {
+        for album in library.albums.iter_mut().filter(|album| album.id == album_id) {
+            if !album.asset_ids.contains(&asset_id) {
+                album.asset_ids.push(asset_id.clone());
+            }
+        }
     }
 }
 
@@ -213,7 +285,7 @@ impl Inner {
         let Some(library) = std::fs::read(&self.layout_cache).ok().and_then(|bytes| serde_json::from_slice::<Library>(&bytes).ok()) else { return };
         self.follow(&library.tags);
         let layout = build(&self.declaration(), &library);
-        *self.last_read.lock().expect("last read lock") = Some(Arc::new(Built { library, layout }));
+        *self.built.lock().expect("layout lock") = Some(Held { built: Arc::new(Built { library, layout }), read_at: None });
     }
 
     /// Keep the library just read on disk, for a restart while the server cannot be reached.
@@ -231,7 +303,7 @@ impl Inner {
         let status = crate::status::Status {
             online: Some(self.online.load(Ordering::SeqCst)),
             describe_units_used: None,
-            ..crate::status::local(&self.state, &self.not_uploaded, None, None)
+            ..crate::status::local(&self.state, &self.not_uploaded.lock().expect("folder lock"), None, None)
         };
         if let Err(error) = crate::status::write_prometheus(&self.state, &status) {
             log::warn!("could not write {} in {}: {error}", crate::status::PROMETHEUS_FILE, self.state.display());
@@ -254,39 +326,122 @@ impl Inner {
     }
 
     fn fresh(&self) -> Option<Arc<Built>> {
-        let built = self.built.lock().expect("layout lock");
-        built.as_ref().filter(|(at, _)| at.elapsed() < FRESHNESS).map(|(_, built)| built.clone())
+        let held = self.built.lock().expect("layout lock");
+        held.as_ref().filter(|held| held.read_at.is_some_and(|at| at.elapsed() < FRESHNESS)).map(|held| held.built.clone())
     }
 
-    async fn built(&self) -> Result<Arc<Built>, SourceError> {
+    /// The layout held, however old.
+    fn held(&self) -> Option<Arc<Built>> {
+        self.built.lock().expect("layout lock").as_ref().map(|held| held.built.clone())
+    }
+
+    /// The layout to answer from. A fresh one at once; else a read is started, and the visit that started it (or any,
+    /// while nothing is held) waits up to [`LISTING_WAIT`] for it. Past that the layout held answers however old, and
+    /// with none the declared folders, empty: a slow server makes the tree old, never an error.
+    async fn layout(&self) -> Arc<Built> {
         if let Some(built) = self.fresh() {
-            return Ok(built);
+            return built;
         }
-        let _turn = self.reading.lock().await;
-        if let Some(built) = self.fresh() {
-            return Ok(built);
+        let mut ended = self.reads.subscribe();
+        let seen = *ended.borrow_and_update();
+        let started = self.start_read();
+        if started || self.held().is_none() {
+            let _ = tokio::time::timeout(LISTING_WAIT, ended.wait_for(|count| *count != seen)).await;
         }
-        let library = match read_library(&self.client, false).await.map_err(source_error) {
-            Ok(library) => library,
-            // Offline, the last layout still answers, however old (the one held, else the library last read, from disk
-            // after a restart); without one, the declared folders do, empty, so a file can still be saved into them (it
-            // waits in the outbox).
-            Err(SourceError::Offline(_) | SourceError::Busy) => {
-                let held = self.built.lock().expect("layout lock").as_ref().map(|(_, built)| built.clone());
-                let last = held.or_else(|| self.last_read.lock().expect("last read lock").clone());
-                return Ok(last.unwrap_or_else(|| Arc::new(Built { layout: build(&self.declaration(), &Library::default()), library: Library::default() })));
-            }
-            Err(error) => return Err(error),
+        if let Some(built) = self.held() {
+            return built;
+        }
+        log::info!("the library is still being read; the declared folders answer, empty");
+        Arc::new(Built { layout: build(&self.declaration(), &Library::default()), library: Library::default() })
+    }
+
+    /// Start a read of the library in the background, unless one runs. Whether this call started it.
+    fn start_read(&self) -> bool {
+        if self.reading.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let (Some(inner), Ok(runtime)) = (self.me.upgrade(), tokio::runtime::Handle::try_current()) else {
+            self.reading.store(false, Ordering::SeqCst);
+            return false;
         };
+        self.read_again.store(false, Ordering::SeqCst);
+        *self.during_read.lock().expect("changes lock") = Some(Vec::new());
+        runtime.spawn(async move { inner.read().await });
+        true
+    }
+
+    /// Read the library and lay it out; a read that fails leaves the layout held, and says why.
+    async fn read(&self) {
+        let started = Instant::now();
+        match read_library(&self.client, false).await {
+            Ok(library) => {
+                let (pictures, albums) = (library.pictures.len(), library.albums.len());
+                self.install(library);
+                let took = started.elapsed();
+                let report = format!("the library was read in {} ms: {pictures} pictures, {albums} albums", took.as_millis());
+                if took >= SLOW_READ {
+                    log::info!("{report}");
+                } else {
+                    log::debug!("{report}");
+                }
+            }
+            Err(error) => {
+                *self.during_read.lock().expect("changes lock") = None;
+                let answering = match self.held() {
+                    Some(_) => "the layout read earlier answers",
+                    None => "the declared folders answer, empty",
+                };
+                log::warn!("reading the library failed after {} ms: {error}; {answering}", started.elapsed().as_millis());
+            }
+        }
+        self.reading.store(false, Ordering::SeqCst);
+        self.reads.send_modify(|count| *count += 1);
+    }
+
+    /// Lay out a library just read, with the changes made while it was read, and tell the mount.
+    fn install(&self, mut library: Library) {
         // The server answered: whatever marked it unreachable (a failed upload) is over.
         self.set_online(true);
         self.follow(&library.tags);
         self.keep_layout(&library);
-        let layout = build(&self.declaration(), &library);
-        let built = Arc::new(Built { library, layout });
-        *self.last_read.lock().expect("last read lock") = Some(built.clone());
-        *self.built.lock().expect("layout lock") = Some((Instant::now(), built.clone()));
-        Ok(built)
+        {
+            let mut held = self.built.lock().expect("layout lock");
+            let changes = self.during_read.lock().expect("changes lock").take().unwrap_or_default();
+            for change in &changes {
+                change(&mut library);
+            }
+            let layout = build(&self.declaration(), &library);
+            let read_at = (!self.read_again.swap(false, Ordering::SeqCst)).then(Instant::now);
+            *held = Some(Held { built: Arc::new(Built { library, layout }), read_at });
+        }
+        let laid_out = self.laid_out.lock().expect("notice lock").clone();
+        if let Some(laid_out) = laid_out {
+            laid_out();
+        }
+    }
+
+    /// What was read is out of date: the next visit reads again (a read running now brings what is out of date too).
+    fn out_of_date(&self) {
+        if let Some(held) = self.built.lock().expect("layout lock").as_mut() {
+            held.read_at = None;
+        }
+        if self.reading.load(Ordering::SeqCst) {
+            self.read_again.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Change the held library in place, without reading it again; a read running now gets the change too.
+    fn change(&self, change: Change) {
+        let mut held = self.built.lock().expect("layout lock");
+        if let Some(current) = held.as_mut() {
+            let mut library = current.built.library.clone();
+            change(&mut library);
+            let layout = build(&self.declaration(), &library);
+            current.built = Arc::new(Built { library, layout });
+        }
+        if let Some(during) = self.during_read.lock().expect("changes lock").as_mut() {
+            during.push(change);
+        }
     }
 
     async fn list(&self, path: &[String]) -> Result<ExtensionListing, SourceError> {
@@ -302,7 +457,7 @@ impl Inner {
                 false => Err(SourceError::NotFound),
             };
         }
-        let built = self.built().await?;
+        let built = self.layout().await;
         let listing = built.layout.listings.get(path).ok_or(SourceError::NotFound)?;
         let mut folders = listing.folders.clone();
         folders.extend(pending.iter().filter(|album| album.parent == path).map(|album| ExtensionFolder {
@@ -388,14 +543,19 @@ impl Inner {
         self.place(path, &place, uploaded.asset_id()).await.map_err(|error| StoreError::Source(source_error(error)))?;
         if let Some(old) = earlier {
             crate::rename::carry_to_new_version(&self.client, &old, uploaded.asset_id()).await.map_err(|error| StoreError::Refused(format!("the new version is in; carrying the old one's items failed: {error}")))?;
-            *self.built.lock().expect("layout lock") = None;
+            // The old picture is in the trash; what else the carrying changed shows after the next read.
+            self.change(Arc::new(move |library: &mut Library| {
+                library.pictures.remove(&old);
+                library.albums.iter_mut().for_each(|album| album.asset_ids.retain(|id| *id != old));
+            }));
+            self.out_of_date();
         }
         Ok(Stored::Placed)
     }
 
     /// The picture listed in the folder under this file name in the layout held now, if one is.
     fn named(&self, path: &[String], name: &str) -> Option<String> {
-        let built = self.built.lock().expect("layout lock").as_ref().map(|(_, built)| built.clone())?;
+        let built = self.held()?;
         let listing = built.layout.listings.get(path)?;
         listing.assets.iter().find(|id| built.library.pictures.get(*id).is_some_and(|picture| picture.asset.original_file_name == name)).cloned()
     }
@@ -457,34 +617,27 @@ impl Inner {
 
     /// Show a picture just placed, without reading the library again.
     fn show(&self, asset: Asset, camera: Option<String>, tags: &[String], album: Option<(String, Option<AlbumInfo>)>) {
-        let mut built = self.built.lock().expect("layout lock");
-        let Some((at, current)) = built.as_ref() else { return };
-        let mut library = current.library.clone();
-        let id = asset.id.clone();
-        let picture = library.pictures.entry(id.clone()).or_insert_with(|| Picture { asset, camera, tags: BTreeSet::new() });
-        picture.tags.extend(tags.iter().cloned());
-        if let Some((album_id, made)) = album {
-            if let Some(made) = made {
-                library.albums.push(made);
-            }
-            if let Some(album) = library.albums.iter_mut().find(|album| album.id == album_id) {
-                if !album.asset_ids.contains(&id) {
-                    album.asset_ids.push(id);
+        let tags = tags.to_vec();
+        self.change(Arc::new(move |library: &mut Library| {
+            let id = asset.id.clone();
+            let picture = library.pictures.entry(id.clone()).or_insert_with(|| Picture { asset: asset.clone(), camera: camera.clone(), tags: BTreeSet::new() });
+            picture.tags.extend(tags.iter().cloned());
+            if let Some((album_id, made)) = &album {
+                if let Some(made) = made.as_ref().filter(|made| !library.albums.iter().any(|album| album.id == made.id)) {
+                    library.albums.push(made.clone());
+                }
+                if let Some(album) = library.albums.iter_mut().find(|album| album.id == *album_id) {
+                    if !album.asset_ids.contains(&id) {
+                        album.asset_ids.push(id);
+                    }
                 }
             }
-        }
-        let layout = build(&self.declaration(), &library);
-        *built = Some((*at, Arc::new(Built { library, layout })));
+        }));
     }
 
     /// Change the laid-out library in place, without reading it again.
-    fn update(&self, change: impl FnOnce(&mut Library)) {
-        let mut built = self.built.lock().expect("layout lock");
-        let Some((at, current)) = built.as_ref() else { return };
-        let mut library = current.library.clone();
-        change(&mut library);
-        let layout = build(&self.declaration(), &library);
-        *built = Some((*at, Arc::new(Built { library, layout })));
+    fn update(&self, change: impl Fn(&mut Library) + Send + Sync + 'static) {
+        self.change(Arc::new(change));
     }
 
     /// Carry out a plan: tags on, tags off, then the trash (pictures keep their tags there). The layout follows.
@@ -509,7 +662,8 @@ impl Inner {
         if !plan.trash.is_empty() {
             self.client.delete_assets(&plan.trash.iter().cloned().collect::<Vec<_>>(), false).await.map_err(fail)?;
         }
-        self.update(|library| *library = plan.applied(library));
+        let plan = plan.clone();
+        self.update(move |library| *library = plan.applied(library));
         Ok(())
     }
 
@@ -519,13 +673,13 @@ impl Inner {
         self.needs_server("deleting a picture")?;
         let declaration = self.declaration();
         let place = place_of(&declaration, path).ok_or(StoreError::NotHere)?;
-        let built = self.built().await.map_err(StoreError::Source)?;
+        let built = self.layout().await;
         let trash = || Plan { trash: [asset_id.to_owned()].into_iter().collect(), ..Plan::default() };
         let plan = match (place.folder.delete, &place.target) {
             (DeleteMode::Picture, _) => trash(),
             (DeleteMode::Tag, Target::Album(album_id)) => {
                 self.client.remove_assets_from_album(album_id, &[asset_id.to_owned()]).await.map_err(|error| StoreError::Source(source_error(error)))?;
-                self.update(|library| library.albums.iter_mut().filter(|album| album.id == *album_id).for_each(|album| album.asset_ids.retain(|id| id != asset_id)));
+                self.update(without_member(album_id, asset_id));
                 return Ok(());
             }
             (DeleteMode::Tag, _) => tag_removal(&declaration, &built.library, path, asset_id).ok_or(StoreError::NotHere)?,
@@ -547,10 +701,11 @@ impl Inner {
         self.needs_server("removing a folder")?;
         if let Some(album_id) = last.strip_prefix("a:") {
             self.client.delete_album(album_id).await.map_err(|error| StoreError::Source(source_error(error)))?;
-            self.update(|library| library.albums.retain(|album| album.id != album_id));
+            let album_id = album_id.to_owned();
+            self.update(move |library| library.albums.retain(|album| album.id != album_id));
             return Ok(());
         }
-        let built = self.built().await.map_err(StoreError::Source)?;
+        let built = self.layout().await;
         let plan = folder_removal(&declaration, &built.library, path).ok_or(StoreError::NotHere)?;
         log::info!("{}: {} tag change(s), {} picture(s) to the trash", shown_path(&declaration, path), plan.untag.values().map(BTreeSet::len).sum::<usize>(), plan.trash.len());
         self.carry_out(&plan).await
@@ -563,7 +718,7 @@ impl Inner {
     /// and refused while no helper is set or it cannot be reached, so nothing is left half done.
     async fn rename_file(&self, asset_id: &str, name: &str) -> Result<(), StoreError> {
         self.needs_server("renaming a picture")?;
-        let Some(address) = &self.renamer else {
+        let Some(address) = self.renamer.get() else {
             return Err(StoreError::Refused("renaming a picture needs the cimx helper (setting layout.renamer)".to_owned()));
         };
         let url = format!("{}/rename", address.trim_end_matches('/'));
@@ -589,28 +744,30 @@ impl Inner {
         self.needs_server("moving a picture")?;
         let declaration = self.declaration();
         let (source, target) = (place_of(&declaration, from).ok_or(StoreError::NotHere)?, place_of(&declaration, to).ok_or(StoreError::NotHere)?);
-        let built = self.built().await.map_err(StoreError::Source)?;
+        let built = self.layout().await;
         let picture: BTreeSet<String> = [asset_id.to_owned()].into_iter().collect();
         let plan = tag_swap(&declaration, &built.library, from, to, &picture).ok_or(StoreError::NotHere)?;
         let fail = |error: immich_api::ApiError| StoreError::Source(source_error(error));
         if let Target::Album(album_id) = &source.target {
             if target.target != source.target {
                 self.client.remove_assets_from_album(album_id, &[asset_id.to_owned()]).await.map_err(fail)?;
-                self.update(|library| library.albums.iter_mut().filter(|album| album.id == *album_id).for_each(|album| album.asset_ids.retain(|id| id != asset_id)));
+                self.update(without_member(album_id, asset_id));
             }
         }
         self.carry_out(&plan).await?;
         match &target.target {
             Target::Album(album_id) if source.target != target.target => {
                 self.client.add_assets_to_album(album_id, &[asset_id.to_owned()]).await.map_err(fail)?;
-                self.update(|library| library.albums.iter_mut().filter(|album| album.id == *album_id).for_each(|album| album.asset_ids.push(asset_id.to_owned())));
+                self.update(with_member(album_id, asset_id));
             }
             Target::Pending(name) => {
                 let (album_id, made) = self.join_pending(&to[..to.len() - 1], name, asset_id).await.map_err(fail)?;
-                self.update(|library| {
-                    library.albums.extend(made);
-                    library.albums.iter_mut().filter(|album| album.id == album_id).for_each(|album| album.asset_ids.push(asset_id.to_owned()));
+                self.update(move |library| {
+                    if let Some(made) = made.as_ref().filter(|made| !library.albums.iter().any(|album| album.id == made.id)) {
+                        library.albums.push(made.clone());
+                    }
                 });
+                self.update(with_member(&album_id, asset_id));
             }
             _ => {}
         }
@@ -642,7 +799,7 @@ impl Inner {
             return self.keep_pending(&pending).map_err(|error| StoreError::LocalFile(error.to_string()));
         }
         self.needs_server("moving or renaming a folder")?;
-        let built = self.built().await.map_err(StoreError::Source)?;
+        let built = self.layout().await;
         if let Some(album_id) = last.strip_prefix("a:") {
             let album = built.library.albums.iter().find(|album| album.id == album_id).ok_or(StoreError::NotHere)?;
             if !in_place {
@@ -659,7 +816,8 @@ impl Inner {
                     return Err(StoreError::Exists);
                 }
                 self.client.update_album(album_id, &AlbumChanges { name: Some(name.to_owned()), ..AlbumChanges::default() }).await.map_err(fail)?;
-                self.update(|library| library.albums.iter_mut().filter(|album| album.id == album_id).for_each(|album| album.name = name.to_owned()));
+                let (album_id, name) = (album_id.to_owned(), name.to_owned());
+                self.update(move |library| library.albums.iter_mut().filter(|album| album.id == album_id).for_each(|album| album.name = name.clone()));
             }
             return Ok(());
         }
@@ -712,10 +870,11 @@ impl Inner {
         }
         log::warn!("the tag {declared} is now {name} in Immich: the declaration should say so (written to {})", file.display());
         *self.effective.lock().expect("declaration lock") = Arc::new(declaration.renamed(value, name));
-        self.update(|library| {
+        let (value, name) = (value.to_owned(), name.to_owned());
+        self.update(move |library| {
             for picture in library.pictures.values_mut() {
-                if picture.tags.remove(value) {
-                    picture.tags.insert(name.to_owned());
+                if picture.tags.remove(&value) {
+                    picture.tags.insert(name.clone());
                 }
             }
         });
@@ -794,7 +953,11 @@ impl TreeExtension for Drive {
     }
 
     fn forget(&self) {
-        *self.inner.built.lock().expect("layout lock") = None;
+        self.inner.out_of_date();
+    }
+
+    fn when_laid_out(&self, laid_out: Arc<dyn Fn() + Send + Sync>) {
+        *self.inner.laid_out.lock().expect("notice lock") = Some(laid_out);
     }
 
     fn takes_files(&self, path: &[String]) -> bool {
@@ -1017,6 +1180,62 @@ mod tests {
         listing.assets.iter().map(|asset| asset.id.as_str()).collect()
     }
 
+    /// A server that takes connections and never answers, as a Gallery far away reading a large library looks.
+    async fn silent_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let serving = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((connection, _)) = listener.accept().await {
+                held.push(connection);
+            }
+        });
+        (address, serving)
+    }
+
+    #[tokio::test]
+    async fn a_slow_server_makes_the_tree_old_never_an_error() {
+        let (server, serving) = silent_server().await;
+        let state = state();
+        let drive = drive_at(&server, &state);
+        // Nothing held yet: every declared folder answers, empty, within the wait; none is an error.
+        let root = drive.list(&[]).await.unwrap();
+        for folder in &root.folders {
+            let started = Instant::now();
+            let listing = drive.list(&path(&[&folder.key])).await.unwrap_or_else(|error| panic!("{} failed: {error}", folder.name));
+            assert!(listing.assets.is_empty(), "{}", folder.name);
+            assert!(started.elapsed() < LISTING_WAIT + Duration::from_secs(1), "{} took {:?}", folder.name, started.elapsed());
+        }
+        // A layout held, out of date: the visit that starts the read waits a moment, the next ones not at all.
+        drive.hold(library_with_album("Trip"));
+        drive.forget();
+        let started = Instant::now();
+        assert_eq!(picture_ids(&drive.list(&path(&["f:photos", "a:al"])).await.unwrap()), ["p1"]);
+        assert!(started.elapsed() < LISTING_WAIT + Duration::from_secs(1));
+        let started = Instant::now();
+        assert_eq!(picture_ids(&drive.list(&path(&["f:photos", "a:al"])).await.unwrap()), ["p1"]);
+        assert!(started.elapsed() < Duration::from_millis(500), "a read runs already: {:?}", started.elapsed());
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn changes_made_while_a_read_runs_are_kept_for_what_it_brings() {
+        let state = state();
+        let drive = drive(&state);
+        drive.hold(Library::default());
+        *drive.inner.during_read.lock().unwrap() = Some(Vec::new());
+        drive.inner.update(with_member("al", "p1"));
+        // The read began before the picture joined the album.
+        let mut read = library_with_album("Trip");
+        read.albums[0].asset_ids.clear();
+        drive.inner.install(read);
+        let held = drive.inner.held().unwrap();
+        assert_eq!(held.library.albums[0].asset_ids, ["p1"], "the change made during the read shows once");
+        drive.inner.update(without_member("al", "p1"));
+        assert!(drive.inner.held().unwrap().library.albums[0].asset_ids.is_empty());
+        assert!(drive.inner.during_read.lock().unwrap().is_none(), "no read runs: nothing is kept");
+    }
+
     #[tokio::test]
     async fn the_library_last_read_answers_after_a_restart_while_the_server_cannot_be_reached() {
         let state = state();
@@ -1100,13 +1319,13 @@ mod tests {
     #[tokio::test]
     async fn the_drive_writes_its_state_for_the_reporter_when_it_changes() {
         let state = state();
-        let mut drive = drive(&state);
+        let drive = drive(&state);
         // The files kept for the user are the machine's own: here, two in a folder of this test.
         let kept = state.join("kept");
         std::fs::create_dir_all(kept.join("Trip")).unwrap();
         std::fs::write(kept.join("Trip/a.jpg"), b"x").unwrap();
         std::fs::write(kept.join("b.jpg"), b"x").unwrap();
-        Arc::get_mut(&mut drive.inner).unwrap().not_uploaded = kept;
+        *drive.inner.not_uploaded.lock().unwrap() = kept;
         let prom = || std::fs::read_to_string(state.join("cimx.prom")).unwrap_or_default();
         assert_eq!(prom(), "", "nothing has changed yet");
 

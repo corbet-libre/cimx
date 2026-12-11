@@ -386,6 +386,19 @@ Changes made in Immich show within one poll of the mount (ten seconds): its tag 
 also each picture's metadata, which a tag change rewrites. With an API key, a tag put on or taken off a picture in
 Immich shows within the layout's freshness window (ten minutes).
 
+### Reading the library
+
+The drive reads the library whole (one search per tag and per album) and lays it out at once; visits within ten
+minutes cost no request. A large library read from afar takes longer than a program waits for a folder, so no visit
+waits for a whole read: the visit that starts one waits two seconds for it, and past that the layout held answers,
+however old (the declared folders, empty, before the first read lands). The read goes on in the background; when it
+lands the drive tells the mount, and the next visit shows it. A slow server makes the tree old, never an error. A
+read that fails leaves the layout held and logs why.
+
+A declared folder whose tag Immich does not have yet (before `cimx apply`) is there, empty, and takes files: the
+tag is made with the first file saved into it. Every refusal and every listing that fails is logged with its reason
+in the drive's journal.
+
 ### Without the server
 
 The drive keeps what it needs in its state folder (`~/.local/share/immich-mount/cimx/<host>-<port>/`), so it is

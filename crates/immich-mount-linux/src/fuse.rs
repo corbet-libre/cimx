@@ -415,17 +415,35 @@ where
     }
     let listing = tokio::spawn(async move { fetching_tree.list(&fetching_key).await });
     let deadline = patience.deadline(deadline);
+    // Every listing that fails says why: a program sees only the error number.
     match tokio::time::timeout(deadline, listing).await {
         // A listing that comes in time does not end the silence early: most come from what the daemon holds already
         // (the root, the sections, fresh folders), which says nothing of the server.
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(failure)) => Ok(Err(SourceError::Protocol(format!("the listing task failed: {failure}")))),
+        Ok(Ok(Ok(entries))) => Ok(Ok(entries)),
+        Ok(Ok(Err(SourceError::NotFound))) => Ok(Err(SourceError::NotFound)),
+        Ok(Ok(Err(error))) => {
+            log::warn!("listing {} failed: {error}", key.storage_key());
+            Ok(Err(error))
+        }
+        Ok(Err(failure)) => {
+            log::warn!("listing {} failed: the listing task failed: {failure}", key.storage_key());
+            Ok(Err(SourceError::Protocol(format!("the listing task failed: {failure}"))))
+        }
         // Past the deadline an older listing, if there is one, beats an error (a server that drops packets).
         Err(elapsed) => {
             if deadline >= SILENCE_PROOF {
                 patience.silent();
             }
-            tree.stale_listing(&key).map(Ok).ok_or(elapsed)
+            match tree.stale_listing(&key) {
+                Some(entries) => {
+                    log::info!("listing {} took over {} ms; an earlier listing answers", key.storage_key(), deadline.as_millis());
+                    Ok(Ok(entries))
+                }
+                None => {
+                    log::warn!("listing {} took over {} ms and no earlier listing is at hand: the caller gets EIO", key.storage_key(), deadline.as_millis());
+                    Err(elapsed)
+                }
+            }
         }
     }
 }
@@ -685,6 +703,12 @@ where
 /// Everything an extension laid out is read again: a folder changed, and with it any number of listings.
 fn forget_extension<Library: LibrarySource, Names: NameMemory>(tree: &Tree<Library, Names>) {
     tree.apply_changes(&immich_mount_core::source::LibraryChanges { everything: true, ..Default::default() });
+}
+
+/// The error a program sees for what an extension refused, logged with the reason: a program sees only the number.
+fn refused(what: &str, error: &StoreError) -> Errno {
+    log::warn!("{what} refused: {error}");
+    errno_for_store(error)
 }
 
 /// The error a program sees for a file or folder an extension did not take.
@@ -1450,7 +1474,7 @@ where
                             forget_extension(&tree);
                             reply.ok()
                         }
-                        Err(error) => reply.error(errno_for_store(&error)),
+                        Err(error) => reply.error(refused(&format!("moving {name:?} to {new_name:?}"), &error)),
                     }
                 });
             }
@@ -1534,7 +1558,7 @@ where
                             tree.invalidate(&folder);
                             reply.ok()
                         }
-                        Err(error) => reply.error(errno_for_store(&error)),
+                        Err(error) => reply.error(refused(&format!("deleting {name:?}"), &error)),
                     }
                 });
             }
@@ -1624,7 +1648,7 @@ where
                     let inode = self.inodes.lock().expect("inode table lock").assign(node.clone(), EntryKind::Folder, folder_path.join(name), true);
                     reply.entry(&Duration::ZERO, &self.attributes(inode, &node, &EntryKind::Folder), self.generation)
                 }
-                Err(error) => reply.error(errno_for_store(&error)),
+                Err(error) => reply.error(refused(&format!("making the folder {name:?}"), &error)),
             };
         }
         let Some(uploads) = self.uploads.as_ref().filter(|_| is_upload_folder(&folder)) else {
@@ -1677,7 +1701,7 @@ where
                             forget_extension(&tree);
                             reply.ok()
                         }
-                        Err(error) => reply.error(errno_for_store(&error)),
+                        Err(error) => reply.error(refused(&format!("deleting the folder {name:?}"), &error)),
                     }
                 });
             }
