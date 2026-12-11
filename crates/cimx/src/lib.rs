@@ -14,6 +14,7 @@ pub mod keep;
 pub mod layout;
 pub mod meter;
 pub mod rename;
+pub mod retire;
 pub mod stack;
 pub mod status;
 pub mod themes;

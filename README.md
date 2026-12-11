@@ -310,6 +310,7 @@ cimx names -d layout.toml --state DIR [--apply]                   # names compos
 cimx names -d layout.toml --state DIR --files [--apply]           # machine-named files renamed to their names
 cimx name -d layout.toml <asset id> <new name> --state DIR [--apply]   # rename one picture for real
 cimx themes -d layout.toml --state DIR [--apply]  # propose theme values; with --apply give the adopted ones
+cimx retire -d layout.toml ~/old/pictures   # proof that every picture and video below is in the Gallery (exit 2 if not)
 cimx hunt -d layout.toml [--state DIR]  # pictures and albums the tree cannot place, and albums other users own
 cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands for
 cimx where -d layout.toml <asset id>    # every path a picture shows at

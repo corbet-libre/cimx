@@ -839,3 +839,28 @@ async fn themes_are_proposed_from_the_described_words_and_only_declared_values_a
         client.delete_tag(&tag.id).await.unwrap();
     }
 }
+
+#[tokio::test]
+#[ignore]
+async fn the_retirement_proof_finds_what_the_gallery_lacks_by_checksum() {
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let folder = std::env::temp_dir().join(format!("cimx-contract-retire-{run}"));
+    std::fs::create_dir_all(folder.join("old")).unwrap();
+    let (kept, missing) = (unique_png(&format!("{run}-kept")), unique_png(&format!("{run}-missing")));
+    std::fs::copy(&kept, folder.join("old/another name.png")).unwrap();
+    std::fs::copy(&missing, folder.join("missing.png")).unwrap();
+    std::fs::write(folder.join("notes.txt"), b"not a picture").unwrap();
+    let id = match client.upload_asset(&kept, &format!("kept-{run}.png"), chrono::Utc::now(), chrono::Utc::now()).await.unwrap() {
+        UploadOutcome::Created(id) => id,
+        other => panic!("{other:?}"),
+    };
+    let proof = cimx::retire::prove(&client, &folder).await.unwrap();
+    assert_eq!((proof.media, proof.kept), (2, 1), "kept by its bytes, whatever its name");
+    assert_eq!(proof.missing, [folder.join("missing.png")]);
+    assert_eq!(proof.not_media, [folder.join("notes.txt")]);
+    assert!(!proof.complete());
+    client.delete_assets(std::slice::from_ref(&id), false).await.unwrap();
+    let trashed = cimx::retire::prove(&client, &folder).await.unwrap();
+    assert_eq!(trashed.trashed, [folder.join("old/another name.png")], "in the trash only: not kept");
+}

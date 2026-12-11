@@ -93,6 +93,12 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Prove that a folder kept the old way may go: every picture and video below it is in the Gallery by its
+    /// checksum (reads only). Lists what is missing, only in the trash, refused, unreadable, and the files that are no
+    /// picture or video. Exit 0 when every picture and video is kept, 2 when not.
+    Retire {
+        folder: PathBuf,
+    },
     /// Propose the values of each declared `[[themes]]` level (the themes of `photos`, say) from the described
     /// pictures' words, without a model call; the proposal is kept in DIR and printed with the declaration lines that
     /// would adopt it. With --apply, the values a person has declared among the kind's tags are given to the folder's
@@ -259,6 +265,41 @@ fn run(cli: Cli) -> Result<()> {
                     println!("{}\t{} -> {}", name.id, name.old.as_deref().unwrap_or("-"), name.new.as_deref().unwrap_or("-"));
                 }
                 eprintln!("{} name(s) {}", changed.len(), if apply { "written" } else { "would change (dry run; --apply to write)" });
+            }
+        }
+        Command::Retire { folder } => {
+            let proof = runtime.block_on(cimx::retire::prove(&client, &folder))?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&proof)?);
+            } else {
+                for path in &proof.missing {
+                    println!("missing\t{}", path.display());
+                }
+                for path in &proof.trashed {
+                    println!("trashed\t{}", path.display());
+                }
+                for (path, reason) in &proof.refused {
+                    println!("refused\t{}\t{reason}", path.display());
+                }
+                for (path, reason) in &proof.unreadable {
+                    println!("unreadable\t{}\t{reason}", path.display());
+                }
+                for path in &proof.not_media {
+                    println!("not-media\t{}", path.display());
+                }
+                eprintln!(
+                    "{} of {} pictures and videos kept in the Gallery; {} missing, {} only in the trash, {} refused, {} unreadable; {} other files",
+                    proof.kept,
+                    proof.media,
+                    proof.missing.len(),
+                    proof.trashed.len(),
+                    proof.refused.len(),
+                    proof.unreadable.len(),
+                    proof.not_media.len()
+                );
+            }
+            if !proof.complete() {
+                std::process::exit(2);
             }
         }
         Command::Themes { state, apply } => {
