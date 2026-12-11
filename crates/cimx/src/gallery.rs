@@ -185,3 +185,28 @@ pub async fn keeper_workflows(client: &Client, url: &str, apply: bool) -> anyhow
     }
     Ok(done)
 }
+
+/// Wait, at most `limit`, until the Gallery's metadata and sidecar queues are idle. A tag changed while the picture's
+/// sidecar job is still pending is undone when that job runs (seen on the disposable Gallery: a tag taken off came
+/// back), and a fresh upload has its metadata job pending; so every tag change waits for both first. The Gallery has
+/// no event for it, so the queues are asked, at growing intervals within the limit. A credential that may not read
+/// the queues (`queue.read`) waits for nothing.
+pub async fn wait_for_metadata(client: &Client, limit: std::time::Duration) {
+    use immich_api::admin::QueueName;
+    let started = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(250);
+    loop {
+        let idle = match client.queues().await {
+            Ok(queues) => queues.iter().filter(|queue| matches!(queue.name, QueueName::MetadataExtraction | QueueName::Sidecar)).all(|queue| queue.is_idle()),
+            Err(_) => true,
+        };
+        if idle || started.elapsed() + pause > limit {
+            if !idle {
+                log::warn!("the Gallery's metadata queues are still busy after {} s; changing tags anyway", limit.as_secs());
+            }
+            return;
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(std::time::Duration::from_secs(5));
+    }
+}

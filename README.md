@@ -134,6 +134,7 @@ cimx check layout.toml                  # validate; print the skeleton it define
 cimx apply -d layout.toml               # the declared tags Immich lacks (dry run)
 cimx apply -d layout.toml --apply       # create them; running it again creates nothing
 cimx keep -d layout.toml                # one pass of the keeper (adds tags only)
+cimx stack -d layout.toml [--apply]     # the stacks the rules would make (dry run), or make them
 cimx hunt -d layout.toml                # pictures and albums the tree cannot place, and albums other users own
 cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands for
 cimx where -d layout.toml <asset id>    # every path a picture shows at

@@ -34,6 +34,9 @@ use crate::layout::{
     build, folder_removal, pending_key, pictures_under, place_of, shown_path, tag_key, tag_removal, tag_swap, AlbumInfo, Layout, Library, Picture, Place, Plan, Target,
 };
 
+/// How long a tag change waits at most for the Gallery's metadata and sidecar jobs.
+const METADATA_WAIT: Duration = Duration::from_secs(120);
+
 /// How long a read library is laid out from before it is read again.
 const FRESHNESS: Duration = Duration::from_secs(10 * 60);
 
@@ -287,6 +290,7 @@ impl Inner {
     /// Give the picture the place's tags and album, and show it in the layout at once.
     async fn place(&self, path: &[String], place: &Place<'_>, asset_id: &str) -> Result<(), immich_api::ApiError> {
         let ids = self.tag_ids(&place.tags).await?;
+        crate::gallery::wait_for_metadata(&self.client, METADATA_WAIT).await;
         self.client.tag_assets_with(&ids, &[asset_id.to_owned()]).await?;
         let album = match &place.target {
             Target::Folder => None,
@@ -373,6 +377,9 @@ impl Inner {
     /// Carry out a plan: tags on, tags off, then the trash (pictures keep their tags there). The layout follows.
     async fn carry_out(&self, plan: &Plan) -> Result<(), StoreError> {
         let fail = |error: immich_api::ApiError| StoreError::Source(source_error(error));
+        if !plan.tag.is_empty() || !plan.untag.is_empty() {
+            crate::gallery::wait_for_metadata(&self.client, METADATA_WAIT).await;
+        }
         for (tag, ids) in &plan.tag {
             let tag_ids = self.tag_ids(std::slice::from_ref(tag)).await.map_err(fail)?;
             self.client.tag_assets_with(&tag_ids, &ids.iter().cloned().collect::<Vec<_>>()).await.map_err(fail)?;

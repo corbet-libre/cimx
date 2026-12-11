@@ -9,4 +9,5 @@ pub mod drive;
 pub mod gallery;
 pub mod keep;
 pub mod layout;
+pub mod stack;
 pub mod status;

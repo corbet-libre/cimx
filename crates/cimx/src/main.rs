@@ -53,6 +53,12 @@ enum Command {
         #[arg(long)]
         keeper: Option<String>,
     },
+    /// The stacks the rules would make (bursts, series the Gallery finds similar, its duplicate groups); with --apply
+    /// they are made.
+    Stack {
+        #[arg(long)]
+        apply: bool,
+    },
     /// Tag what the tree cannot place yet (rules, album places, complete folders from the pictures' own data), once;
     /// with --serve, as a helper woken by HTTP requests on the socket systemd passes (or --listen), ending when idle.
     Keep {
@@ -127,6 +133,25 @@ fn run(cli: Cli) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     match cli.command {
         Command::Check { .. } | Command::Status { .. } => unreachable!("answered above"),
+        Command::Stack { apply } => {
+            let done = runtime.block_on(cimx::stack::run(&client, &declaration, apply))?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&done)?);
+            } else {
+                for stack in &done.stacks {
+                    let rules: Vec<String> = stack.rules.iter().map(|rule| serde_json::to_value(rule).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default()).collect();
+                    println!("{}\t{}", rules.join(","), stack.members.join(" "));
+                }
+                eprintln!(
+                    "{} stacks of {} pictures ({} calls saved, {} similarity checks){}",
+                    done.stacks.len(),
+                    done.pictures,
+                    done.calls_saved,
+                    done.similarity_checks,
+                    if apply { format!("; {} made", done.made) } else { "; dry run, --apply to make them".to_owned() }
+                );
+            }
+        }
         Command::Keep { serve, listen, idle } => {
             if !serve {
                 let done = runtime.block_on(cimx::keep::pass(&client, &declaration))?;

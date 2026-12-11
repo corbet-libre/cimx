@@ -58,6 +58,7 @@ async fn declared_tags_are_created_once_and_tagged_pictures_land_in_their_folder
     client.tag_assets_with(&[id_of(&top), id_of(&device)], std::slice::from_ref(&deep)).await.unwrap();
     client.tag_assets_with(&[id_of(&top)], std::slice::from_ref(&shallow)).await.unwrap();
 
+    cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
     let library = read_library(&client, false).await.unwrap();
     let layout = build(&declaration, &library);
     let folder = top_key(&declaration.folders[0]);
@@ -150,6 +151,7 @@ async fn saving_into_folders_tags_refuses_or_adds_duplicates_and_makes_albums() 
     let second = unique_png(&format!("{run}-2"));
     assert_eq!(drive.store(&[pics_key.clone(), part], &second, &format!("second-{run}.png"), modified).await, Ok(Stored::Placed));
 
+    cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
     let library = read_library(&client, false).await.unwrap();
     let layout = build(&declaration, &library);
     let id_named = |wanted: &str| library.pictures.iter().find(|(_, picture)| picture.asset.original_file_name == wanted).map(|(id, _)| id.clone()).unwrap();
@@ -200,6 +202,7 @@ async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
     let ids = |library: &cimx::layout::Library| -> Vec<String> {
         names.iter().map(|name| library.pictures.iter().find(|(_, picture)| picture.asset.original_file_name == *name).map(|(id, _)| id.clone()).unwrap_or_default()).collect()
     };
+    cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
     let library = read_library(&client, false).await.unwrap();
     let [first, second, third]: [String; 3] = ids(&library).try_into().unwrap();
 
@@ -209,6 +212,7 @@ async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
     drive.remove(&at_one, &second).await.unwrap();
     // A move within `shots` swaps the device.
     drive.move_file(&at_one, &first, &at_two).await.unwrap();
+    cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
     let library = read_library(&client, false).await.unwrap();
     let layout = build(&declaration, &library);
     assert!(!library.pictures.contains_key(&third), "trashed");
@@ -218,6 +222,7 @@ async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
     // Renaming the tag folder renames the tag in Immich.
     drive.move_folder(&at_two, std::slice::from_ref(&shots_key), &three).await.unwrap();
     let renamed = declaration.renamed(&two, &three);
+    cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
     let library = read_library(&client, false).await.unwrap();
     assert!(library.tags.iter().any(|(_, value)| *value == three));
     assert_eq!(build(&renamed, &library).paths_of(&first), [vec![shots_key.clone(), tag_key(&three)]]);
@@ -225,6 +230,7 @@ async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
     // Taking the folder away: the first shows nowhere else, so it goes to the trash with its tags.
     let drive = Drive::new(renamed.clone(), client.clone(), &state).unwrap();
     drive.remove_folder(&[shots_key.clone(), tag_key(&three)]).await.unwrap();
+    cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
     let library = read_library(&client, false).await.unwrap();
     assert!(!library.pictures.contains_key(&first));
 
@@ -267,6 +273,7 @@ async fn the_keeper_tags_by_rules_fills_complete_folders_and_places_strays_and_i
 
     let done = cimx::keep::pass(&client, &declaration).await.unwrap();
     assert!(done.pictures_tagged >= 2, "{done:?}");
+    cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
     let library = read_library(&client, false).await.unwrap();
     let tags_of = |id: &str| library.pictures.get(id).map(|picture| picture.tags.clone()).unwrap_or_default();
     assert!(["2025", "02", shots.as_str()].iter().all(|tag| tags_of(&shot).contains(*tag)), "{:?}", tags_of(&shot));

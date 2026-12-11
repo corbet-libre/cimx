@@ -225,6 +225,9 @@ pub struct Pass {
 pub async fn pass(client: &immich_api::Client, declaration: &Declaration) -> Result<Pass, immich_api::ApiError> {
     let library = crate::gallery::read_library(client, true).await?;
     let plan = plan(declaration, &library);
+    if !plan.tag.is_empty() {
+        crate::gallery::wait_for_metadata(client, std::time::Duration::from_secs(120)).await;
+    }
     crate::gallery::add_tags(client, &plan).await?;
     let after = build(declaration, &plan.applied(&library));
     let pictures: BTreeSet<&String> = plan.tag.values().flatten().collect();
