@@ -4,6 +4,7 @@
 //! engine turns the pictures' tags and the albums into that tree; the mount shows it, and the `cimx` command checks
 //! the declaration, creates its tags and hunts the pictures and albums whose tags keep them out of the tree.
 
+pub mod classify;
 pub mod declaration;
 pub mod describe;
 pub mod drive;

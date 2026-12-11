@@ -75,6 +75,9 @@ enum Command {
         /// Take the pictures in turn from each category.
         #[arg(long)]
         spread: bool,
+        /// Take exactly the pictures whose ids this file lists, one per line, in that order.
+        #[arg(long, conflicts_with = "spread")]
+        ids: Option<PathBuf>,
         #[arg(long)]
         apply: bool,
     },
@@ -101,8 +104,12 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         idle: u64,
     },
-    /// List pictures and albums whose tags keep them out of the tree.
-    Hunt,
+    /// List pictures and albums whose tags keep them out of the tree; with --state, an untagged picture the classifier
+    /// was not sure of is listed as needing it, with its best category.
+    Hunt {
+        #[arg(long)]
+        state: Option<PathBuf>,
+    },
     /// The tags a folder stands for, by its path below the root.
     Explain { path: String },
     /// Every path a picture shows at, by its Asset id.
@@ -163,7 +170,7 @@ fn run(cli: Cli) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     match cli.command {
         Command::Check { .. } | Command::Status { .. } => unreachable!("answered above"),
-        Command::Describe { state, limit, preview, spread, apply } => {
+        Command::Describe { state, limit, preview, spread, ids, apply } => {
             let workers = match (std::env::var("CLOUDFLARE_ACCOUNT_ID"), std::env::var("WORKERS_AI_TOKEN")) {
                 (Ok(account), Ok(token)) if !account.is_empty() && !token.is_empty() => Some(cimx::describe::Provider { account, token }),
                 _ => None,
@@ -173,7 +180,18 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("no declared endpoint is configured (the hosted one needs CLOUDFLARE_ACCOUNT_ID and WORKERS_AI_TOKEN)");
             }
             let mode = if apply { cimx::describe::Mode::Apply } else if preview { cimx::describe::Mode::Preview } else { cimx::describe::Mode::Plan };
-            let done = runtime.block_on(cimx::describe::run(&client, &declaration, &state, limit, &endpoints, mode, spread))?;
+            let ids = match ids {
+                Some(file) => std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading {}", file.display()))?
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                    .map(str::to_owned)
+                    .collect(),
+                None => Vec::new(),
+            };
+            let selection = cimx::describe::Selection { limit: if ids.is_empty() { limit } else { ids.len() }, spread, ids };
+            let done = runtime.block_on(cimx::describe::run(&client, &declaration, &state, &selection, &endpoints, mode))?;
             println!("{}", serde_json::to_string_pretty(&done)?);
             if !apply {
                 eprintln!("{}", if preview { "preview: model calls under the meter, nothing written to the Gallery" } else { "dry run: no model call, nothing written" });
@@ -245,9 +263,12 @@ fn run(cli: Cli) -> Result<()> {
                 eprintln!("{} of {} declared tags missing{}", missing.len(), declaration.tags().len(), if apply { "" } else { " (dry run; --apply to create)" });
             }
         }
-        Command::Hunt => {
+        Command::Hunt { state } => {
             let library = runtime.block_on(read_library(&client, true))?;
-            let layout = build(&declaration, &library);
+            let mut layout = build(&declaration, &library);
+            if let Some(state) = &state {
+                cimx::classify::mark(&mut layout.findings, &cimx::classify::verdicts(state));
+            }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&layout.findings)?);
             } else {
@@ -366,7 +387,9 @@ fn status(cli: &Cli, mount: Option<&Path>, state: Option<&Path>, hunt: bool) -> 
         if hunt {
             let declaration = Declaration::read(cli.declaration.as_deref().context("--hunt needs the declaration")?)?;
             let library = runtime.block_on(read_library(&client(cli.server.as_deref(), cli.key_file.as_deref())?, true))?;
-            report.hunt = Some(cimx::status::hunt_counts(&build(&declaration, &library).findings));
+            let mut findings = build(&declaration, &library).findings;
+            cimx::classify::mark(&mut findings, &cimx::classify::verdicts(&state));
+            report.hunt = Some(cimx::status::hunt_counts(&findings));
             let done = cimx::describe::described(&state);
             report.describe_pictures_waiting = Some(library.pictures.keys().filter(|id| !done.contains(*id)).count());
             report.describe_units_ceiling = Some(f64::from(declaration.describe.neurons_per_day));

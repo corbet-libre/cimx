@@ -1,9 +1,9 @@
 //! Describing pictures: one model call per picture (one per stack), within the daily meter, the description in the
 //! picture's description field and the whole record in its key-value metadata (`cimx.describe`).
 //!
-//! Two seams, as declared data (`[describe]` in the declaration): a picture's category is an optional input (today
-//! its first top folder tag, else `unknown`; later wherever a classifier puts it) and an optional output (a profile
-//! field of kind `category`). The category's profile says whether the picture reaches the paid model at all, the
+//! Two seams, as declared data (`[describe]` in the declaration): a picture's category is an optional input (its
+//! first top folder tag, or the one the keeper's free steps would give it, or the declared classifier's sure verdict)
+//! and an optional output (a profile field of kind `category`). The category's profile says whether the picture reaches the paid model at all, the
 //! prompt, the answer's fields, and the templates of the description and of a name; what it leaves out is the
 //! built-in default (the measured prompt p1). The order of work does not depend on the category: newest taken first.
 //! A person's description is never overwritten: only an empty one, a camera's or app's placeholder, or exactly the
@@ -77,8 +77,8 @@ pub fn resolve(profile: &Profile, language: &str) -> Resolved {
 }
 
 /// The category a picture comes with, from the free steps: the owner's own top folder tag (the first in the
-/// declaration's order), else the first declared metadata rule that matches. `None`: only a classifier can settle it
-/// (a seam; until one is wired in, such a picture is described with the `unknown` category's profile).
+/// declaration's order), else the first declared metadata rule that matches. `None`: only the classifier can settle
+/// it (without one declared, such a picture is described with the `unknown` category's profile).
 pub fn category_of(declaration: &Declaration, tags: &BTreeSet<String>, file_name: &str, camera: Option<&str>) -> Option<String> {
     if let Some(tag) = declaration.folders.iter().map(|folder| folder.tag()).find(|tag| tags.contains(*tag)) {
         return Some(tag.to_owned());
@@ -127,8 +127,8 @@ pub fn parts_of(answer: &Answer, facts: &Facts, people_named: &[String], rules: 
 }
 
 /// A name composed from stored parts: each slot takes the first of its parts that is known; words are lowercase and
-/// joined by `_`, a hyphen inside a word becomes `_` unless the word is declared hyphenated, dropped words and
-/// repeated words are left out, at most `max_words` words. `None` when nothing is known.
+/// joined by `_`, a hyphen inside a word becomes `_` unless the word is declared hyphenated, dropped words, words with
+/// a digit and repeated words are left out, at most `max_words` words. `None` when nothing is known.
 pub fn compose(parts: &BTreeMap<String, String>, slots: &[Vec<String>], rules: &NameRules) -> Option<String> {
     let mut words: Vec<String> = Vec::new();
     for slot in slots {
@@ -139,7 +139,8 @@ pub fn compose(parts: &BTreeMap<String, String>, slots: &[Vec<String>], rules: &
             let word = word.to_lowercase();
             let word = if rules.hyphenated.contains(&word) { word } else { word.replace('-', "_") };
             let word: String = word.chars().filter(|character| character.is_alphanumeric() || *character == '_' || *character == '-').collect();
-            if word.is_empty() || rules.drop.contains(&word) || words.contains(&word) {
+            // No digits in a name: a number only ever tells a stack's members apart, and a date is a folder level.
+            if word.is_empty() || word.chars().any(|character| character.is_ascii_digit()) || rules.drop.contains(&word) || words.contains(&word) {
                 continue;
             }
             words.push(word);
@@ -227,10 +228,10 @@ pub fn request(profile: &Resolved, categories: &[String], facts: &Facts, picture
 /// smallest size that answers as well (512) keeps the transfer small.
 pub const EDGE: u32 = 512;
 
-/// The Gallery's preview shrunk to `EDGE` pixels on its long edge, as JPEG.
-pub fn shrink(preview: &[u8]) -> anyhow::Result<Vec<u8>> {
+/// The Gallery's preview shrunk to `edge` pixels on its long edge, as JPEG.
+pub fn shrink(preview: &[u8], edge: u32) -> anyhow::Result<Vec<u8>> {
     let picture = image::load_from_memory(preview)?;
-    let small = if picture.width().max(picture.height()) > EDGE { picture.resize(EDGE, EDGE, image::imageops::FilterType::Triangle) } else { picture };
+    let small = if picture.width().max(picture.height()) > edge { picture.resize(edge, edge, image::imageops::FilterType::Triangle) } else { picture };
     let mut out = std::io::Cursor::new(Vec::new());
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(&small.to_rgb8())?;
     Ok(out.into_inner())
@@ -323,6 +324,12 @@ pub struct Record {
     pub model: String,
     /// The category the picture came with (the seam's input).
     pub category: String,
+    /// Where it came from: `tag`, `rule` (the keeper's free steps) or `classifier`.
+    #[serde(default)]
+    pub category_from: String,
+    /// The classifier's probability, where it settled the category.
+    #[serde(default)]
+    pub category_p: Option<f64>,
     /// The category the answer gave, where its profile asks for one (the seam's output).
     pub category_found: Option<String>,
     pub text_only: bool,
@@ -363,6 +370,11 @@ impl Endpoints {
     }
 
     async fn call(&self, endpoint: Endpoint, body: &Value) -> anyhow::Result<Value> {
+        self.call_model(endpoint, MODEL, body).await
+    }
+
+    /// A call to a model: the local endpoint answers with its own; the hosted one is asked for `model`.
+    async fn call_model(&self, endpoint: Endpoint, model: &str, body: &Value) -> anyhow::Result<Value> {
         let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build()?;
         let request = match (endpoint, &self.local, &self.workers) {
             (Endpoint::Local, Some(local), _) => {
@@ -375,7 +387,7 @@ impl Endpoints {
                 };
             }
             (Endpoint::Workers, _, Some(workers)) => {
-                http.post(format!("https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{MODEL}", workers.account)).bearer_auth(&workers.token).json(body)
+                http.post(format!("https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{model}", workers.account)).bearer_auth(&workers.token).json(body)
             }
             _ => anyhow::bail!("the endpoint {endpoint:?} is not configured"),
         };
@@ -405,8 +417,11 @@ pub enum Mode {
 pub struct Item {
     pub id: String,
     pub category: String,
-    /// The category came from a free step (`tag`, `rule`), or needs the classifier.
+    /// The category came from a free step (`tag`, `rule`), or from the classifier.
     pub category_from: String,
+    /// The classifier's verdict, where it was asked: its best category, sure or not, and the probability.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<(String, f64)>,
     /// The endpoint a real run would use first.
     pub endpoint: Option<Endpoint>,
     pub text_only: bool,
@@ -438,13 +453,28 @@ pub fn described(state: &Path) -> BTreeSet<String> {
     std::fs::read(done_file(state)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
-/// Describe up to `limit` pictures, newest taken first, within the meter. Without `provider` it is a dry run: it
-/// reads the Gallery and plans, and makes no call to the provider and writes nothing.
-/// With `spread`, the `limit` pictures are taken in turn from each category, so a sample shows every category there is.
-pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: &Path, limit: usize, endpoints: &Endpoints, mode: Mode, spread: bool) -> anyhow::Result<Run> {
+/// Which pictures a run takes: up to `limit`, newest taken first; with `spread` in turn from each category, so a sample
+/// shows every category there is; with `ids`, exactly those, in that order (a sample chosen beforehand).
+#[derive(Debug, Clone, Default)]
+pub struct Selection {
+    pub limit: usize,
+    pub spread: bool,
+    pub ids: Vec<String>,
+}
+
+/// Describe the selected pictures within the meter. In `Plan` mode it reads the Gallery and plans, and makes no call
+/// and writes nothing. A picture no free step settles goes to the declared classifier first; one it is not sure of is
+/// not described and waits (`needs-classifier`).
+pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: &Path, selection: &Selection, endpoints: &Endpoints, mode: Mode) -> anyhow::Result<Run> {
     let settings = &declaration.describe;
+    let limit = selection.limit;
     let meter = Meter::new(state, f64::from(settings.neurons_per_day));
-    let library = crate::gallery::read_library(client, false).await?;
+    let library = crate::gallery::read_library(client, true).await?;
+    // The tags the keeper's free steps (source albums, the owner's albums, the rules) would give: a picture the keeper
+    // has not reached yet is categorised as it will be.
+    let keeper = crate::keep::plan(declaration, &library);
+    let mut verdicts = crate::classify::verdicts(state);
+    let question = settings.classifier.as_ref().map(|classifier| hash(&crate::classify::question(classifier).to_string()));
     let mut done = described(state);
     // One description per stack: its primary's; the members share it.
     let mut members: HashMap<String, Vec<String>> = HashMap::new();
@@ -454,9 +484,9 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
         not_primary.extend(others.iter().cloned());
         members.insert(stack.primary_asset_id.clone(), others);
     }
-    let mut stills: Vec<immich_api::Asset> = client
-        .search_all_assets(&immich_api::AssetQuery::default(), 1000)
-        .await?
+    let everything = client.search_all_assets(&immich_api::AssetQuery::default(), 1000).await?;
+    let by_id: HashMap<String, immich_api::Asset> = everything.iter().map(|asset| (asset.id.clone(), asset.clone())).collect();
+    let mut stills: Vec<immich_api::Asset> = everything
         .into_iter()
         .filter(|asset| {
             asset.kind == immich_api::AssetKind::Image
@@ -469,9 +499,15 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
     stills.sort_by(|left, right| right.local_date_time.cmp(&left.local_date_time).then_with(|| left.id.cmp(&right.id)));
     let mut run = Run { waiting: stills.len(), used_today: meter.used_today(), ceiling: meter.ceiling(), items: Vec::new() };
     let mut planned = run.used_today;
-    let tags_of = |id: &str| library.pictures.get(id).map(|picture| picture.tags.clone()).unwrap_or_default();
+    let tags_of = |id: &str| {
+        let mut tags = library.pictures.get(id).map(|picture| picture.tags.clone()).unwrap_or_default();
+        tags.extend(keeper.tag.iter().filter(|(_, ids)| ids.contains(id)).map(|(tag, _)| tag.clone()));
+        tags
+    };
     let found_of = |asset: &immich_api::Asset| category_of(declaration, &tags_of(&asset.id), &asset.original_file_name, crate::gallery::camera_of(asset).as_deref());
-    let chosen: Vec<immich_api::Asset> = if spread {
+    let chosen: Vec<immich_api::Asset> = if !selection.ids.is_empty() {
+        selection.ids.iter().filter_map(|id| by_id.get(id).cloned()).collect()
+    } else if selection.spread {
         let mut by_category: BTreeMap<String, std::collections::VecDeque<immich_api::Asset>> = BTreeMap::new();
         for asset in stills {
             by_category.entry(found_of(&asset).unwrap_or_else(|| "unknown".to_owned())).or_default().push_back(asset);
@@ -489,7 +525,7 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
         stills.into_iter().take(limit).collect()
     };
     for asset in chosen {
-        let tags = tags_of(&asset.id);
+        let tags = library.pictures.get(&asset.id).map(|picture| picture.tags.clone()).unwrap_or_default();
         let camera = crate::gallery::camera_of(&asset);
         let found = found_of(&asset);
         let category_from = match &found {
@@ -497,12 +533,12 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             Some(_) => "rule",
             None => "classifier",
         };
-        let category = found.unwrap_or_else(|| "unknown".to_owned());
-        let profile = resolve(&settings.profile(&category), &settings.language);
+        let mut category = found.clone().unwrap_or_else(|| "unknown".to_owned());
         let mut item = Item {
             id: asset.id.clone(),
             category: category.clone(),
             category_from: category_from.to_owned(),
+            classifier: None,
             endpoint: endpoints.first(),
             text_only: false,
             estimate: 0.0,
@@ -514,11 +550,6 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             name: None,
             seconds: 0.0,
         };
-        if !profile.model {
-            item.status = "not-sent".to_owned();
-            run.items.push(item);
-            continue;
-        }
         let text: Vec<String> = client.asset_ocr(&asset.id).await.unwrap_or_default().into_iter().map(|read| read.text).collect();
         let facts = Facts {
             taken: asset.local_date_time,
@@ -526,8 +557,89 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             camera,
             text: text.join(" "),
         };
+        let mut category_p = None;
+        if let (None, Some(classifier), Some(question)) = (&found, &settings.classifier, &question) {
+            let known = verdicts.get(&asset.id).filter(|verdict| verdict.question == *question).cloned();
+            let state_text = format!("{}\nfile name: {}", facts.lines(), asset.original_file_name);
+            let verdict = match known {
+                Some(verdict) => Some(verdict),
+                None if mode == Mode::Plan || endpoints.workers.is_none() => {
+                    // Not asked yet: a plan counts the question's cost and describes nothing for it.
+                    let units = crate::classify::estimate(classifier, &state_text, crate::classify::picture_tokens(classifier.edge, classifier.edge));
+                    item.estimate = units;
+                    item.status = if mode == Mode::Plan { "planned-classifier".to_owned() } else { "needs-classifier".to_owned() };
+                    if mode == Mode::Plan {
+                        if planned + units > run.ceiling {
+                            break;
+                        }
+                        planned += units;
+                    }
+                    item.category = "unsettled".to_owned();
+                    run.items.push(item);
+                    continue;
+                }
+                None => {
+                    let small = shrink(&client.thumbnail(&asset.id, immich_api::ThumbnailSize::Preview).await?.0, classifier.edge)?;
+                    let size = image::load_from_memory(&small).map(|picture| (picture.width(), picture.height())).unwrap_or((classifier.edge, classifier.edge));
+                    let units = crate::classify::estimate(classifier, &state_text, crate::classify::picture_tokens(size.0, size.1));
+                    let Some(reservation) = meter.reserve(&format!("{}-classify-{}", asset.id, Utc::now().timestamp_nanos_opt().unwrap_or_default()), units)? else {
+                        break; // the meter is full for today
+                    };
+                    let started = std::time::Instant::now();
+                    let called = endpoints.call_model(Endpoint::Workers, crate::classify::MODEL, &crate::classify::request(classifier, &state_text, Some(&small))).await;
+                    item.seconds += started.elapsed().as_secs_f64();
+                    let (verdict, spent) = match called {
+                        Ok(response) => crate::classify::check(&response, classifier),
+                        Err(error) => (Err(error.to_string()), units),
+                    };
+                    meter.settle(&reservation, spent)?;
+                    item.neurons += spent;
+                    match verdict {
+                        Ok(verdict) => {
+                            verdicts.insert(asset.id.clone(), verdict.clone());
+                            crate::classify::keep(state, &verdicts)?;
+                            Some(verdict)
+                        }
+                        Err(error) => {
+                            item.status = format!("classifier-failed: {error}");
+                            item.category = "unsettled".to_owned();
+                            run.items.push(item);
+                            continue;
+                        }
+                    }
+                }
+            };
+            if let Some(verdict) = verdict {
+                item.classifier = Some((verdict.category.clone(), verdict.probability));
+                if !verdict.settled {
+                    // Never guessed: it waits, and the hunt lists it.
+                    item.status = "needs-classifier".to_owned();
+                    item.category = "unsettled".to_owned();
+                    run.items.push(item);
+                    continue;
+                }
+                category = verdict.category.clone();
+                category_p = Some(verdict.probability);
+                item.category = category.clone();
+                if mode == Mode::Apply {
+                    // The category is the top folder's tag, given to the picture and its stack's members; the keeper
+                    // completes the levels it can read.
+                    let mut plan = crate::layout::Plan::default();
+                    let ids = plan.tag.entry(category.clone()).or_default();
+                    ids.insert(asset.id.clone());
+                    ids.extend(members.get(&asset.id).into_iter().flatten().cloned());
+                    crate::gallery::add_tags(client, &plan).await?;
+                }
+            }
+        }
+        let profile = resolve(&settings.profile(&category), &settings.language);
+        if !profile.model {
+            item.status = "not-sent".to_owned();
+            run.items.push(item);
+            continue;
+        }
         item.text_only = profile.text_only_from.is_some_and(|least| facts.text.chars().count() >= least);
-        item.estimate = estimate(&profile, &facts, !item.text_only);
+        item.estimate += estimate(&profile, &facts, !item.text_only);
         if mode == Mode::Plan {
             if item.endpoint == Some(Endpoint::Workers) && planned + item.estimate > run.ceiling {
                 break;
@@ -538,12 +650,14 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             run.items.push(item);
             continue;
         }
-        let picture = if item.text_only { None } else { Some(shrink(&client.thumbnail(&asset.id, immich_api::ThumbnailSize::Preview).await?.0)?) };
+        let picture = if item.text_only { None } else { Some(shrink(&client.thumbnail(&asset.id, immich_api::ThumbnailSize::Preview).await?.0, EDGE)?) };
         let mut record = Record {
             v: 1,
             prompt: PROMPT.to_owned(),
             model: MODEL.to_owned(),
             category,
+            category_from: category_from.to_owned(),
+            category_p,
             category_found: None,
             text_only: item.text_only,
             facts: hash(&facts.lines()),
@@ -792,6 +906,8 @@ mod tests {
         let vague: BTreeMap<String, String> =
             [("setting", "indoor"), ("event", "unknown"), ("subject", "food can")].into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect();
         assert_eq!(compose(&vague, &photos, &rules).as_deref(), Some("food_can"), "a part with only dropped words falls through to the next");
+        let printed: BTreeMap<String, String> = [("occasion".to_owned(), "Sommerfest 2026".to_owned()), ("type".to_owned(), "poster".to_owned())].into_iter().collect();
+        assert_eq!(compose(&printed, &[vec!["occasion".into()], vec!["type".into()]], &rules).as_deref(), Some("sommerfest_poster"), "no digits in a name");
     }
 
     #[test]
@@ -807,7 +923,7 @@ mod tests {
         let big = image::DynamicImage::new_rgb8(1440, 1080);
         let mut bytes = std::io::Cursor::new(Vec::new());
         big.write_to(&mut bytes, image::ImageFormat::Jpeg).unwrap();
-        let small = image::load_from_memory(&shrink(bytes.get_ref()).unwrap()).unwrap();
+        let small = image::load_from_memory(&shrink(bytes.get_ref(), EDGE).unwrap()).unwrap();
         assert_eq!((small.width(), small.height()), (512, 384));
     }
 

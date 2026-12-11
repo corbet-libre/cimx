@@ -164,8 +164,9 @@ members'), but only over an empty description, a camera or app placeholder, or t
 person's text is never replaced. The whole record goes into the picture's key-value metadata under `cimx.describe`.
 
 Two seams are declared data, so the order of classifying and describing can change without code: a picture's
-category is an input (the owner's own top folder tag; else the first declared free rule on its metadata; else a
-classifier's answer, a seam not wired yet, and until then the `unknown` profile) and can be an output (a field of kind `category`, answered from the closed list `categories`). The category's profile says
+category is an input (the owner's own top folder tag; else the tag the keeper's free steps give it, from a source
+album, an album of the owner's or a declared free rule on its metadata; else the declared classifier's sure answer)
+and can be an output (a field of kind `category`, answered from the closed list `categories`). The category's profile says
 whether its pictures reach the paid model at all, and gives the prompt, the answer's fields and the templates of the
 description and of a name. A category without a profile uses `default`; an undeclared `default` is the built-in one
 (prompt p1, fields caption, setting, subject, keywords, medium and people).
@@ -187,9 +188,17 @@ max_tokens = 150
 [describe.profiles.unknown]
 model = false                                # never sent to the paid model
 
-[[describe.classify]]                        # free rules, after the owner's tag, before a classifier
+[[describe.classify]]                        # free rules, after the owner's tag, before the classifier
 category = "photos"
 camera = true
+
+[describe.classifier]                        # for pictures no free step settles
+question = "Which kind of picture is this?"
+threshold = 0.5                              # below it the picture is not guessed: it waits
+edge = 384                                   # the long edge of the picture sent
+[describe.classifier.categories]             # the choices: top folders, one sentence each
+photos = "a photo taken with a camera of real people, places or things"
+screenshots = "a capture of a phone's or computer's screen"
 
 endpoints = ["workers"]                      # where descriptions come from (under [describe]): the hosted model
 
@@ -206,7 +215,17 @@ and joined by `_` (never a space), at most `max_words`. The parts are kept in th
 every name again under changed rules without a model call (a dry run lists old and new; `--apply` writes the records).
 Descriptions come from the hosted model (`workers`), under the daily meter; the credential is read from
 `CLOUDFLARE_ACCOUNT_ID` and `WORKERS_AI_TOKEN` in the environment. The picture sent is the Gallery's preview shrunk
-to 512 pixels on its long edge.
+to 512 pixels on its long edge. A word with a digit never enters a name: a number only tells a stack's members
+apart, and a date is a folder level.
+
+The classifier is a hosted decision model (Clef-Flash on Workers AI, under the same daily meter): one closed question
+with the declared categories as its choices, the picture (at `edge` pixels) before the facts the Gallery knows, and a
+probability for each choice in the answer. It is asked only about a picture no free step settles, once per picture
+and question (the verdicts are kept in `DIR/classified.json`). A verdict at or above the threshold settles the
+category: `--apply` gives the picture and its stack's members that top folder's tag, and the keeper completes the
+levels it can read. Below the threshold the picture is never guessed: it is not described, and
+`cimx hunt --state DIR` lists it as `needs-classifier` with its best category and the probability in percent.
+`--ids FILE` takes exactly the pictures a file lists (one id a line), in that order, for a sample chosen beforehand.
 
 ### Commands
 
@@ -216,9 +235,9 @@ cimx apply -d layout.toml               # the declared tags Immich lacks (dry ru
 cimx apply -d layout.toml --apply       # create them; running it again creates nothing
 cimx keep -d layout.toml                # one pass of the keeper (adds tags only)
 cimx stack -d layout.toml [--apply]     # the stacks the rules would make (dry run), or make them
-cimx describe -d layout.toml --state DIR [--limit N] [--spread] [--preview | --apply]   # plan, preview, or describe
+cimx describe -d layout.toml --state DIR [--limit N] [--spread | --ids FILE] [--preview | --apply]   # plan, preview, or describe
 cimx names -d layout.toml --state DIR [--apply]                   # names composed again from stored parts
-cimx hunt -d layout.toml                # pictures and albums the tree cannot place, and albums other users own
+cimx hunt -d layout.toml [--state DIR]  # pictures and albums the tree cannot place, and albums other users own
 cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands for
 cimx where -d layout.toml <asset id>    # every path a picture shows at
 cimx rmdir -d layout.toml screenshots/laptop [--apply]   # what deleting that folder does (dry run), or do it

@@ -307,7 +307,7 @@ async fn stacking_and_describing_dry_runs_read_and_plan_but_write_nothing() {
     assert_eq!(stacks.made, 0, "a dry run makes no stack");
     let state = std::env::temp_dir().join(format!("cimx-contract-describe-{run}"));
     let endpoints = cimx::describe::Endpoints { order: declaration.describe.endpoints.clone(), local: None, workers: None };
-    let planned = cimx::describe::run(&client, &declaration, &state, 5, &endpoints, cimx::describe::Mode::Plan, false).await.unwrap();
+    let planned = cimx::describe::run(&client, &declaration, &state, &cimx::describe::Selection { limit: 5, ..Default::default() }, &endpoints, cimx::describe::Mode::Plan).await.unwrap();
     assert!(planned.items.len() >= 2 && planned.items.iter().all(|item| item.status == "planned" && item.estimate > 0.0), "{planned:?}");
     assert_eq!(planned.used_today, 0.0, "nothing was spent");
     assert!(cimx::describe::described(&state).is_empty(), "nothing marked as described");

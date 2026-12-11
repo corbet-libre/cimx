@@ -78,6 +78,41 @@ pub struct Describe {
     /// How names are written.
     #[serde(default)]
     pub names: NameRules,
+    /// The paid classifier for pictures no free step settles; none declared: such pictures wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<Classifier>,
+}
+
+/// The classifier: one closed question over the declared categories, answered with a probability for each, the
+/// picture at `edge` pixels. Below `threshold` the picture is not guessed: it stays unsettled and the hunt lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Classifier {
+    /// The question, in plain words.
+    #[serde(default = "default_question")]
+    pub question: String,
+    /// The choices: each a top folder's tag, with one sentence saying what belongs there.
+    pub categories: BTreeMap<String, String>,
+    /// The least probability that settles a picture.
+    #[serde(default = "default_threshold")]
+    pub threshold: f64,
+    /// The long edge of the picture sent.
+    #[serde(default = "default_classifier_edge")]
+    pub edge: u32,
+}
+
+impl Eq for Classifier {}
+
+fn default_question() -> String {
+    "Which kind of picture is this?".to_owned()
+}
+
+fn default_threshold() -> f64 {
+    0.5
+}
+
+fn default_classifier_edge() -> u32 {
+    384
 }
 
 impl Default for Describe {
@@ -91,6 +126,7 @@ impl Default for Describe {
             endpoints: default_endpoints(),
             local: None,
             names: NameRules::default(),
+            classifier: None,
         }
     }
 }
@@ -499,6 +535,21 @@ impl Declaration {
                 }
             }
         }
+        if let Some(classifier) = &self.describe.classifier {
+            let bad = |problem: String| DeclarationError::BadDescribe(format!("the classifier: {problem}"));
+            if classifier.categories.len() < 2 {
+                return Err(bad("it needs at least two categories".to_owned()));
+            }
+            if let Some(category) = classifier.categories.keys().find(|category| !top.contains(&category.as_str())) {
+                return Err(bad(format!("`{category}` is no top folder's tag")));
+            }
+            if !(classifier.threshold > 0.0 && classifier.threshold <= 1.0) {
+                return Err(bad("the threshold lies above 0 and at most 1".to_owned()));
+            }
+            if !(64..=1024).contains(&classifier.edge) {
+                return Err(bad("the edge lies from 64 to 1024 pixels".to_owned()));
+            }
+        }
         for (index, rule) in self.rules.iter().enumerate() {
             let bad = |problem: String| DeclarationError::BadRule { index: index + 1, problem };
             if let Some(tag) = rule.tags.iter().find(|tag| !declared.contains(tag)) {
@@ -645,6 +696,20 @@ mod tests {
         assert_eq!(declared.describe.profile("photos").fields.unwrap()["kind"], FieldKind::Category);
         let wrong = text.replace("[\"kind\"]]", "[\"place\"]]");
         assert!(matches!(Declaration::parse(&wrong), Err(DeclarationError::BadDescribe(_))));
+    }
+
+    #[test]
+    fn a_classifier_chooses_among_top_folders_only() {
+        let text = format!(
+            "{EXAMPLE}\n[describe.classifier]\nthreshold = 0.6\n[describe.classifier.categories]\nphotos = \"a photo\"\nscreenshots = \"a capture of a screen\"\n"
+        );
+        let declared = Declaration::parse(&text).unwrap();
+        let classifier = declared.describe.classifier.unwrap();
+        assert_eq!((classifier.threshold, classifier.edge, classifier.question.as_str()), (0.6, 384, "Which kind of picture is this?"));
+        assert!(Declaration::parse(EXAMPLE).unwrap().describe.classifier.is_none(), "none unless declared");
+        for wrong in [text.replace("photos = ", "posters = "), text.replace("0.6", "1.5"), text.replace("screenshots = \"a capture of a screen\"\n", "")] {
+            assert!(matches!(Declaration::parse(&wrong), Err(DeclarationError::BadDescribe(_))), "{wrong}");
+        }
     }
 
     #[test]
