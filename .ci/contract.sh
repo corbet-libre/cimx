@@ -16,11 +16,13 @@ token=$(call "${json[@]}" --data "$account" "$url/api/auth/login" | jq -r .acces
 key=$(call "${json[@]}" --header "Authorization: Bearer $token" --data '{"name":"contract","permissions":["all"]}' "$url/api/api-keys" | jq -r .secret)
 [ -n "$key" ] && [ "$key" != null ] || { echo "contract: no API key was made" >&2; exit 1; }
 
-IMMICH_URL=$url IMMICH_API_KEY_FULL=$key CIMX_DISPOSABLE=1 cargo test --locked -p cimx --test contract -- --ignored --test-threads=1
+# Hard limits, so a test that hangs ends the run with its output instead of holding the runner.
+IMMICH_URL=$url IMMICH_API_KEY_FULL=$key CIMX_DISPOSABLE=1 timeout --kill-after=30 900 \
+  cargo test --locked -p cimx --test contract -- --ignored --test-threads=1
 
 # The daemon binary with a cimx layout, mounted for real (offline: it needs no Gallery), where the runner has FUSE.
 if [ -e /dev/fuse ] && command -v fusermount3 >/dev/null; then
-  cargo test --locked -p immich-mount --test daemon -- --ignored
+  timeout --kill-after=15 300 cargo test --locked -p immich-mount --test daemon -- --ignored --nocapture
 else
   echo "contract: no /dev/fuse or fusermount3 on this runner; the daemon test runs where FUSE is"
 fi
