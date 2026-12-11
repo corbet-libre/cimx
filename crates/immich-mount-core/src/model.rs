@@ -5,7 +5,7 @@
 use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 
 /// A photo or video in the library.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Asset {
     pub id: String,
     pub original_file_name: String,

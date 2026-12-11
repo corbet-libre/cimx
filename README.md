@@ -315,7 +315,7 @@ sections.
 | Save under a temporary name and rename it (`.part`, `.tmp`, `.temp`, `.crdownload`, `~`, and GIO's and rsync's names) | Held until it has its final name, then uploaded once |
 | Make a folder in a tag folder | It is an album, placed where it was made. Until its first picture it exists only on this computer; that picture makes the album in Immich. A name a folder there already has is refused, a declared tag folder's included. No folders at the root, none inside an album |
 | Save a picture into an album folder | Uploaded, given the tags of the album's place, and added to the album |
-| Save while the server cannot be reached | The file waits in an outbox in the drive's data folder, written to disk before `close()` returns, and goes up when the server is back (oldest first); one the server then refuses is kept in `outbox/failed/`. Folders are refused while offline |
+| Save while the server cannot be reached | The file waits in an outbox in the drive's data folder, written to disk before `close()` returns, and goes up when the server is back (oldest first); one the server then refuses is kept in `outbox/failed/`. Folders, deleting, moving and renaming are refused while offline (see "Without the server") |
 | Save a file that is not a photo or video | Refused before a byte is copied ("Operation not supported") |
 | Save `desktop.ini`, `.DS_Store`, `Thumbs.db` or `._*` | Accepted and thrown away: nothing is uploaded, nothing is shown |
 
@@ -342,6 +342,22 @@ deleted, moved or renamed in the drive.
 Changes made in Immich show within one poll of the mount (ten seconds): its tag list is watched, and with a session
 also each picture's metadata, which a tag change rewrites. With an API key, a tag put on or taken off a picture in
 Immich shows within the layout's freshness window (ten minutes).
+
+### Without the server
+
+The drive keeps what it needs in its state folder (`~/.local/share/immich-mount/cimx/<host>-<port>/`), so it is
+useful while Immich cannot be reached, a restart included:
+
+| Kept | In | While the server cannot be reached |
+|---|---|---|
+| The library as last read | `layout-cache.json`, written durably after every read of the library and loaded at start | Folders list their pictures as that read had them, however long ago it was (a restart with no read behind it lists the declared folders, empty). Changes made in Immich meanwhile show once the server answers |
+| Saves | `outbox/`: the file and what it is, on disk before `close()` returns | They wait and go up oldest first when the server is back; a file the server cannot be reached for stays in place, one it refuses moves to `outbox/failed/` |
+| Albums made in the tree | `pending-albums.json` | They stay until their first picture |
+
+What needs the server is refused at once, with the reason ("the Immich server cannot be reached: deleting a picture
+needs the server"), and nothing is queued for later: making a folder, deleting a picture or a folder, moving a picture
+or a folder, renaming a picture or a folder. An empty album made on this host needs no server and can still be removed,
+moved or renamed.
 
 ### Building and testing
 

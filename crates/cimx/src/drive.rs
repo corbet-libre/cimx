@@ -6,9 +6,12 @@
 //!
 //! Writing: a file put into a folder is uploaded and gets exactly that folder's tags (fewer levels, fewer tags); in an
 //! album folder it also joins the album. A duplicate gets the tags, or is refused, as the top folder declares. A folder
-//! made in the tree is an album: it lives on this host until its first file places it. While the server cannot be
-//! reached, the last layout answers (the declared folders, empty, when there is none), a file is kept in the outbox on
-//! local storage and sent when the server is back, and folders are refused.
+//! made in the tree is an album: it lives on this host until its first file places it.
+//!
+//! Offline: the library last read is kept in the state folder (`layout-cache.json`) and loaded at start, so the last
+//! layout answers however long ago it was read, also after a restart (the declared folders, empty, when there is none).
+//! A file is kept in the outbox on local storage and sent when the server is back, oldest first. Anything that needs
+//! the server (making a folder, deleting, moving or renaming) is refused at once with the reason.
 //! The files desktops leave beside pictures are taken and thrown away.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -105,6 +108,11 @@ struct Inner {
     outbox: PathBuf,
     online: AtomicBool,
     draining: tokio::sync::Mutex<()>,
+    /// Where the library last read is kept on disk (`layout-cache.json`).
+    layout_cache: PathBuf,
+    /// The library last read, from the server in this run or else from `layout-cache.json`: the layout that answers
+    /// while the server cannot be reached and nothing newer is held.
+    last_read: Mutex<Option<Arc<Built>>>,
 }
 
 impl Drive {
@@ -113,28 +121,30 @@ impl Drive {
         std::fs::create_dir_all(outbox.join("failed"))?;
         let pending_file = state.join("pending-albums.json");
         let pending = std::fs::read(&pending_file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        Ok(Drive {
-            inner: Arc::new(Inner {
-                uploader: ImmichSource::new(client.clone()),
-                effective: Mutex::new(Arc::new(declaration.clone())),
-                known: Mutex::new(std::fs::read(state.join("tag-ids.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()),
-                state: state.to_path_buf(),
-                declared: declaration,
-                client,
-                renamer: None,
-                built: Mutex::new(None),
-                reading: tokio::sync::Mutex::new(()),
-                pending_file,
-                pending: Mutex::new(pending),
-                made: Mutex::new(HashMap::new()),
-                making: tokio::sync::Mutex::new(()),
-                tag_ids: Mutex::new(HashMap::new()),
-                replacing: Mutex::new(HashMap::new()),
-                outbox,
-                online: AtomicBool::new(true),
-                draining: tokio::sync::Mutex::new(()),
-            }),
-        })
+        let inner = Arc::new(Inner {
+            uploader: ImmichSource::new(client.clone()),
+            effective: Mutex::new(Arc::new(declaration.clone())),
+            known: Mutex::new(std::fs::read(state.join("tag-ids.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()),
+            state: state.to_path_buf(),
+            declared: declaration,
+            client,
+            renamer: None,
+            built: Mutex::new(None),
+            reading: tokio::sync::Mutex::new(()),
+            pending_file,
+            pending: Mutex::new(pending),
+            made: Mutex::new(HashMap::new()),
+            making: tokio::sync::Mutex::new(()),
+            tag_ids: Mutex::new(HashMap::new()),
+            replacing: Mutex::new(HashMap::new()),
+            outbox,
+            online: AtomicBool::new(true),
+            draining: tokio::sync::Mutex::new(()),
+            layout_cache: state.join("layout-cache.json"),
+            last_read: Mutex::new(None),
+        });
+        inner.restore_layout();
+        Ok(Drive { inner })
     }
 
     /// Lay out `library` as if it had just been read (tests).
@@ -187,6 +197,32 @@ impl Inner {
         *self.effective.lock().expect("declaration lock") = Arc::new(effective);
     }
 
+    /// Load the library kept on disk by an earlier run, laid out by the declaration of this one (a cache written under
+    /// another declaration is as good: the layout is built from the library alone). A file that cannot be read is
+    /// ignored; the next read of the library makes a new one.
+    fn restore_layout(&self) {
+        let Some(library) = std::fs::read(&self.layout_cache).ok().and_then(|bytes| serde_json::from_slice::<Library>(&bytes).ok()) else { return };
+        self.follow(&library.tags);
+        let layout = build(&self.declaration(), &library);
+        *self.last_read.lock().expect("last read lock") = Some(Arc::new(Built { library, layout }));
+    }
+
+    /// Keep the library just read on disk, for a restart while the server cannot be reached.
+    fn keep_layout(&self, library: &Library) {
+        let bytes = serde_json::to_vec(library).expect("the library serialises");
+        if let Err(error) = write_durably(&self.layout_cache, &bytes) {
+            log::warn!("could not keep the library for offline use in {}: {error}", self.layout_cache.display());
+        }
+    }
+
+    /// Refuse at once what only the server can do while it cannot be reached; `what` names it.
+    fn needs_server(&self, what: &str) -> Result<(), StoreError> {
+        match self.online.load(Ordering::SeqCst) {
+            true => Ok(()),
+            false => Err(StoreError::Source(SourceError::Offline(format!("{what} needs the server")))),
+        }
+    }
+
     fn fresh(&self) -> Option<Arc<Built>> {
         let built = self.built.lock().expect("layout lock");
         built.as_ref().filter(|(at, _)| at.elapsed() < FRESHNESS).map(|(_, built)| built.clone())
@@ -202,17 +238,23 @@ impl Inner {
         }
         let library = match read_library(&self.client, false).await.map_err(source_error) {
             Ok(library) => library,
-            // Offline, the last layout still answers, however old; without one, the declared folders do, empty, so a
-            // file can still be saved into them (it waits in the outbox).
+            // Offline, the last layout still answers, however old (the one held, else the library last read, from disk
+            // after a restart); without one, the declared folders do, empty, so a file can still be saved into them (it
+            // waits in the outbox).
             Err(SourceError::Offline(_) | SourceError::Busy) => {
-                let last = self.built.lock().expect("layout lock").as_ref().map(|(_, built)| built.clone());
+                let held = self.built.lock().expect("layout lock").as_ref().map(|(_, built)| built.clone());
+                let last = held.or_else(|| self.last_read.lock().expect("last read lock").clone());
                 return Ok(last.unwrap_or_else(|| Arc::new(Built { layout: build(&self.declaration(), &Library::default()), library: Library::default() })));
             }
             Err(error) => return Err(error),
         };
+        // The server answered: whatever marked it unreachable (a failed upload) is over.
+        self.online.store(true, Ordering::SeqCst);
         self.follow(&library.tags);
+        self.keep_layout(&library);
         let layout = build(&self.declaration(), &library);
         let built = Arc::new(Built { library, layout });
+        *self.last_read.lock().expect("last read lock") = Some(built.clone());
         *self.built.lock().expect("layout lock") = Some((Instant::now(), built.clone()));
         Ok(built)
     }
@@ -442,6 +484,7 @@ impl Inner {
     /// Delete a picture from a folder: to the trash, or, where the top folder deletes by tag, its tag (in an album
     /// folder: its membership) comes off; one that would then show nowhere goes to the trash with its tags.
     async fn remove(&self, path: &[String], asset_id: &str) -> Result<(), StoreError> {
+        self.needs_server("deleting a picture")?;
         let declaration = self.declaration();
         let place = place_of(&declaration, path).ok_or(StoreError::NotHere)?;
         let built = self.built().await.map_err(StoreError::Source)?;
@@ -469,6 +512,7 @@ impl Inner {
             pending.retain(|album| !(album.parent == path[..path.len() - 1] && album.name == name));
             return self.keep_pending(&pending).map_err(|error| StoreError::LocalFile(error.to_string()));
         }
+        self.needs_server("removing a folder")?;
         if let Some(album_id) = last.strip_prefix("a:") {
             self.client.delete_album(album_id).await.map_err(|error| StoreError::Source(source_error(error)))?;
             self.update(|library| library.albums.retain(|album| album.id != album_id));
@@ -486,6 +530,7 @@ impl Inner {
     /// renames after it (the tree shows the new name once the library is read again). Refused with the helper's reason,
     /// and refused while no helper is set or it cannot be reached, so nothing is left half done.
     async fn rename_file(&self, asset_id: &str, name: &str) -> Result<(), StoreError> {
+        self.needs_server("renaming a picture")?;
         let Some(address) = &self.renamer else {
             return Err(StoreError::Refused("renaming a picture needs the cimx helper (setting layout.renamer)".to_owned()));
         };
@@ -509,6 +554,7 @@ impl Inner {
     }
 
     async fn move_file(&self, from: &[String], asset_id: &str, to: &[String]) -> Result<(), StoreError> {
+        self.needs_server("moving a picture")?;
         let declaration = self.declaration();
         let (source, target) = (place_of(&declaration, from).ok_or(StoreError::NotHere)?, place_of(&declaration, to).ok_or(StoreError::NotHere)?);
         let built = self.built().await.map_err(StoreError::Source)?;
@@ -563,6 +609,7 @@ impl Inner {
             }
             return self.keep_pending(&pending).map_err(|error| StoreError::LocalFile(error.to_string()));
         }
+        self.needs_server("moving or renaming a folder")?;
         let built = self.built().await.map_err(StoreError::Source)?;
         if let Some(album_id) = last.strip_prefix("a:") {
             let album = built.library.albums.iter().find(|album| album.id == album_id).ok_or(StoreError::NotHere)?;
@@ -775,9 +822,16 @@ mod tests {
     use crate::layout::Picture;
 
     fn drive(state: &Path) -> Drive {
-        let declaration = Declaration::parse(include_str!("../tests/example.toml")).unwrap();
         // Nothing answers on port 9: every request fails as offline at once.
-        let client = Client::new("http://127.0.0.1:9", Some(immich_api::Credential::ApiKey("unused".into())), "cimx-tests").unwrap();
+        drive_at("http://127.0.0.1:9", state)
+    }
+
+    fn drive_at(server: &str, state: &Path) -> Drive {
+        let declaration = Declaration::parse(include_str!("../tests/example.toml")).unwrap();
+        // A request is tried once: a server that hangs up is not asked again.
+        let client = Client::new(server, Some(immich_api::Credential::ApiKey("unused".into())), "cimx-tests")
+            .unwrap()
+            .with_retry_policy(immich_api::RetryPolicy { max_retries: 0, ..immich_api::RetryPolicy::default() });
         Drive::new(declaration, client, state).unwrap()
     }
 
@@ -885,5 +939,124 @@ mod tests {
         assert_eq!(drive.drain().await, 0, "still offline: nothing sent, nothing lost");
         assert_eq!(std::fs::read_dir(state.join("outbox")).unwrap().count(), 3, "both files and failed/ remain");
         assert_eq!(drive.store(&[], &file, "shot.png", Utc::now()).await, Err(StoreError::NotHere));
+    }
+
+    /// A server that keeps each request it is sent and hangs up without an answer: every call fails as offline, and
+    /// what it kept shows what the drive asked for, in order.
+    async fn hanging_up_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let kept = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let kept = kept.clone();
+                tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let count = stream.read(&mut chunk).await.unwrap_or(0);
+                        if count == 0 {
+                            break;
+                        }
+                        received.extend_from_slice(&chunk[..count]);
+                        if let Some(end) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&received[..end]).to_lowercase();
+                            let length: usize = head.lines().find_map(|line| line.strip_prefix("content-length:")).and_then(|value| value.trim().parse().ok()).unwrap_or(0);
+                            if received.len() >= end + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                    kept.lock().unwrap().push(String::from_utf8_lossy(&received).into_owned());
+                });
+            }
+        });
+        (address, requests)
+    }
+
+    fn picture_ids(listing: &ExtensionListing) -> Vec<&str> {
+        listing.assets.iter().map(|asset| asset.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_library_last_read_answers_after_a_restart_while_the_server_cannot_be_reached() {
+        let state = state();
+        let before = drive(&state);
+        let library = library_with_album("Trip");
+        // What a read of the library leaves behind (reading needs a server).
+        before.inner.keep_layout(&library);
+        assert!(state.join("layout-cache.json").is_file());
+        // A new run, the server unreachable: the album is listed and lists its picture.
+        let after = drive(&state);
+        let photos = after.list(&path(&["f:photos"])).await.unwrap();
+        assert!(photos.folders.iter().any(|folder| folder.key == "a:al" && folder.name == "Trip"));
+        assert_eq!(picture_ids(&after.list(&path(&["f:photos", "a:al"])).await.unwrap()), ["p1"]);
+        // Nothing was read, so nothing was written over the cache.
+        assert_eq!(serde_json::from_slice::<Library>(&std::fs::read(state.join("layout-cache.json")).unwrap()).unwrap(), library);
+    }
+
+    #[tokio::test]
+    async fn a_cache_that_cannot_be_read_is_ignored_and_the_declared_folders_answer_empty() {
+        let state = state();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("layout-cache.json"), b"{ not the library").unwrap();
+        let drive = drive(&state);
+        let photos = drive.list(&path(&["f:photos"])).await.unwrap();
+        assert!(photos.assets.is_empty());
+        assert!(photos.folders.iter().any(|folder| folder.name == "family"), "the declared folders are there");
+    }
+
+    #[tokio::test]
+    async fn the_outbox_is_sent_oldest_first_and_a_file_the_server_cannot_be_reached_for_stays() {
+        let state = state();
+        let (server, requests) = hanging_up_server().await;
+        let drive = drive_at(&server, &state);
+        let folder = path(&["f:screenshots", "t:laptop", "t:2026"]);
+        // "b" is queued before "a": the order they were saved in, not their names, decides.
+        let (older, newer) = (state.join("b.png"), state.join("a.png"));
+        std::fs::write(&older, b"the file saved first").unwrap();
+        std::fs::write(&newer, b"the file saved second").unwrap();
+        drive.inner.queue(&folder, &older, "b.png", Utc::now()).unwrap();
+        drive.inner.queue(&folder, &newer, "a.png", Utc::now()).unwrap();
+        let waiting = |extension: &str| std::fs::read_dir(state.join("outbox")).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().ends_with(extension)).count();
+        assert_eq!((waiting(".json"), waiting(".bytes")), (2, 2));
+        assert_eq!(drive.drain().await, 0, "the server hangs up: nothing is sent");
+        assert_eq!((waiting(".json"), waiting(".bytes")), (2, 2), "both files stay where they were");
+        assert!(std::fs::read_dir(state.join("outbox/failed")).unwrap().next().is_none(), "none was given up on");
+        // The server heard of the oldest file only: the drain stopped at it.
+        let heard = requests.lock().unwrap().clone();
+        let (older_sum, newer_sum) = (immich_api::Sha1Checksum::of_file(&older).await.unwrap().to_base64(), immich_api::Sha1Checksum::of_file(&newer).await.unwrap().to_base64());
+        assert!(!heard.is_empty());
+        assert!(heard.iter().all(|request| request.contains(&older_sum) && !request.contains(&newer_sum)), "{heard:?}");
+    }
+
+    #[tokio::test]
+    async fn what_needs_the_server_is_refused_at_once_while_it_cannot_be_reached() {
+        let state = state();
+        let drive = drive(&state);
+        drive.hold(library_with_album("Trip"));
+        assert_eq!(drive.make_folder(&path(&["f:photos"]), "Party"), Ok("p:Party".to_owned()));
+        drive.connection(false);
+        let offline = |what: &str| Err(StoreError::Source(SourceError::Offline(format!("{what} needs the server"))));
+        let photos = path(&["f:photos"]);
+        let year = path(&["f:photos", "t:2026"]);
+        assert_eq!(drive.remove(&photos, "p1").await, offline("deleting a picture"));
+        assert_eq!(drive.move_file(&photos, "p1", &year).await, offline("moving a picture"));
+        assert_eq!(drive.rename_file(&photos, "p1", "two.jpg").await, offline("renaming a picture"));
+        assert_eq!(drive.remove_folder(&path(&["f:photos", "a:al"])).await, offline("removing a folder"));
+        assert_eq!(drive.remove_folder(&year).await, offline("removing a folder"));
+        assert_eq!(drive.move_folder(&path(&["f:photos", "a:al"]), &photos, "Journey").await, offline("moving or renaming a folder"));
+        assert_eq!(drive.move_folder(&year, &photos, "2026").await, offline("moving or renaming a folder"));
+        // Nothing changed: the album and its picture are still listed.
+        assert!(drive.list(&photos).await.unwrap().folders.iter().any(|folder| folder.name == "Trip"));
+        assert_eq!(picture_ids(&drive.list(&path(&["f:photos", "a:al"])).await.unwrap()), ["p1"]);
+        // An empty album made here needs no server to be forgotten.
+        assert_eq!(drive.remove_folder(&path(&["f:photos", "p:Party"])).await, Ok(()));
+        assert!(!drive.list(&photos).await.unwrap().folders.iter().any(|folder| folder.key == "p:Party"));
+        // Back online, the same calls are tried (and here fail, nothing answers).
+        drive.connection(true);
+        assert!(!matches!(drive.remove(&photos, "p1").await, Err(StoreError::Source(SourceError::Offline(reason))) if reason.ends_with("needs the server")));
     }
 }

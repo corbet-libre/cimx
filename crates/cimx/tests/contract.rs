@@ -758,3 +758,37 @@ async fn the_helper_gives_machine_named_files_their_composed_names_and_never_ren
     assert_eq!(client.asset_details(&ids[1]).await.unwrap().original_file_name, persons_name, "a person's name stays");
     helper.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn the_library_last_read_is_kept_for_a_restart_while_the_server_cannot_be_reached() {
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let (top, device) = (format!("cxkept{run}"), format!("cxdev{run}"));
+    let declaration = Declaration::parse(&format!("[kinds.device]\ntags = [\"{device}\"]\n[[folders]]\nname = \"{top}\"\nlevels = [\"device\"]\n")).unwrap();
+    let state = std::env::temp_dir().join(format!("cimx-contract-kept-{run}"));
+    let deep = vec![top_key(&declaration.folders[0]), tag_key(&device)];
+    let name = format!("kept-{run}.png");
+    let drive = Drive::new(declaration.clone(), client.clone(), &state).unwrap();
+    assert_eq!(drive.store(&deep, &unique_png(&run), &name, chrono::Utc::now()).await, Ok(Stored::Placed));
+    settle(&client).await;
+
+    // A read of the library keeps it in the state folder.
+    drive.forget();
+    let listed = drive.list(&deep).await.unwrap();
+    assert!(listed.assets.iter().any(|asset| asset.original_file_name == name), "the picture is listed");
+    assert!(state.join("layout-cache.json").is_file());
+
+    // A new run with the server unreachable lists the same picture, and refuses what needs the server.
+    let unreachable = Client::new("http://127.0.0.1:9", Some(Credential::ApiKey("unused".into())), "cimx/contract-tests").unwrap();
+    let restarted = Drive::new(declaration, unreachable, &state).unwrap();
+    let offline = restarted.list(&deep).await.unwrap();
+    assert!(offline.assets.iter().any(|asset| asset.original_file_name == name), "listed from the kept library");
+    restarted.connection(false);
+    let id = offline.assets.iter().find(|asset| asset.original_file_name == name).unwrap().id.clone();
+    assert!(matches!(restarted.remove(&deep, &id).await, Err(StoreError::Source(immich_mount_core::source::SourceError::Offline(_)))));
+
+    for tag in client.tags().await.unwrap().into_iter().filter(|tag| [&top, &device].contains(&&tag.value)) {
+        client.delete_tag(&tag.id).await.unwrap();
+    }
+}

@@ -27,7 +27,7 @@ use serde::Serialize;
 use crate::declaration::{Declaration, GapMode, TopFolder};
 
 /// A picture and the values of every tag of the user's on it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Picture {
     pub asset: Asset,
     /// The camera that made it (make and model), when its metadata says.
@@ -36,7 +36,7 @@ pub struct Picture {
 }
 
 /// An album, with the ids of its pictures.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AlbumInfo {
     pub id: String,
     pub name: String,
@@ -47,7 +47,7 @@ pub struct AlbumInfo {
 }
 
 /// What the layout is made from.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Library {
     /// By Asset id.
     pub pictures: BTreeMap<String, Picture>,
