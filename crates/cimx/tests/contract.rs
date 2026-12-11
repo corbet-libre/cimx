@@ -384,7 +384,7 @@ async fn the_keepers_helper_describes_waiting_pictures_after_its_pass_and_never_
     let describer = std::sync::Arc::new(cimx::keep::Describer { state: state.clone(), endpoints });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(30), Some(describer)));
+    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(30), Some(describer), None));
     let wake = || async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -413,4 +413,134 @@ async fn the_keepers_helper_describes_waiting_pictures_after_its_pass_and_never_
     assert_eq!(record.value["name"], "mountains_lake", "the built-in profile has no slots: the keywords give the name");
     assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2, "the model was asked");
     helper.abort();
+}
+
+async fn upload(client: &Client, run: &str, label: &str) -> String {
+    let file = unique_png(&format!("{run}-{label}"));
+    match client.upload_asset(&file, &format!("IMG_{label}_{run}.png"), chrono::Utc::now(), chrono::Utc::now()).await.unwrap() {
+        UploadOutcome::Created(id) => id,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn settle(client: &Client) {
+    cimx::gallery::wait_for_metadata(client, std::time::Duration::from_secs(120)).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_rename_carries_everything_over_and_resumes_after_a_stop_at_any_step() {
+    use immich_api::{AlbumChanges, AssetChanges, NewAlbum, NewFace, NewMemory, NewPerson, NewSharedLink};
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let state = std::env::temp_dir().join(format!("cimx-contract-rename-{run}"));
+    let (picture, partner) = (upload(&client, &run, "carry").await, upload(&client, &run, "partner").await);
+    settle(&client).await;
+
+    // Everything a picture can carry, set on the one to be renamed.
+    let taken = chrono::DateTime::parse_from_rfc3339("2021-06-05T14:30:00+02:00").unwrap();
+    client
+        .update_asset(
+            &picture,
+            &AssetChanges {
+                description: Some("A person's own words.".into()),
+                rating: Some(Some(4)),
+                favorite: Some(true),
+                date_time_original: Some(taken),
+                latitude: Some(47.37),
+                longitude: Some(8.54),
+                visibility: Some(immich_api::Visibility::Archive),
+                ..AssetChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+    settle(&client).await;
+    let tag = client.upsert_tags(&[format!("cxr{run}")]).await.unwrap().remove(0);
+    client.tag_assets_with(std::slice::from_ref(&tag.id), std::slice::from_ref(&picture)).await.unwrap();
+    settle(&client).await;
+    let album = client.create_album(&NewAlbum { name: format!("cxralbum{run}"), asset_ids: vec![picture.clone(), partner.clone()], ..NewAlbum::default() }).await.unwrap();
+    client.update_album(&album.id, &AlbumChanges { thumbnail_asset_id: Some(picture.clone()), ..AlbumChanges::default() }).await.unwrap();
+    let link = client
+        .create_shared_link(&NewSharedLink { slug: Some(format!("cxr{run}")), ..NewSharedLink::to_assets(std::slice::from_ref(&picture)) })
+        .await
+        .unwrap();
+    client.set_asset_metadata(&picture, &[("cimx.test".to_owned(), serde_json::json!({"carried": true}))]).await.unwrap();
+    let stack = client.create_stack(&[picture.clone(), partner.clone()]).await.unwrap();
+    assert_eq!(stack.primary_asset_id, picture);
+    let person = client.create_person(&NewPerson { name: Some(format!("Person {run}")), ..NewPerson::default() }).await.unwrap();
+    client
+        .create_face(&NewFace { asset_id: picture.clone(), person_id: person.id.clone(), x: 2, y: 2, width: 4, height: 4, image_width: 16, image_height: 16 })
+        .await
+        .unwrap();
+    let memory = client
+        .create_memory(&NewMemory {
+            kind: immich_api::MemoryKind::OnThisDay,
+            data: immich_api::MemoryData { year: 2021, person_id: None, person_name: None },
+            memory_at: chrono::Utc::now(),
+            asset_ids: vec![picture.clone()],
+            is_saved: None,
+            show_at: None,
+            hide_at: None,
+            seen_at: None,
+        })
+        .await
+        .unwrap();
+    settle(&client).await;
+    let before = cimx::rename::record(&client, &picture).await.unwrap();
+    for (item, present) in [
+        ("description", before.description.is_some()),
+        ("rating", before.rating == Some(4)),
+        ("favourite", before.favorite),
+        ("place", before.latitude.is_some()),
+        ("tags", before.tags.contains(&tag.id)),
+        ("album", before.albums.contains(&album.id)),
+        ("cover", before.covers.contains(&album.id)),
+        ("share link", before.shared_links.contains(&link.id)),
+        ("metadata", before.metadata.contains_key("cimx.test")),
+        ("stack", before.stack_others == [partner.clone()] && before.stack_lead.as_deref() == Some(picture.as_str())),
+        ("face", before.faces.iter().any(|face| face.person.as_deref() == Some(person.id.as_str()))),
+        ("memory", before.memories.contains(&memory.id)),
+    ] {
+        assert!(present, "the test set no {item}: {before:?}");
+    }
+
+    // A refused name: another file type.
+    assert!(cimx::rename::preflight(&client, &picture, "renamed.jpg").await.unwrap().is_err());
+
+    // Stopped after the original is held, and the journal then claims the delete happened when it did not (the
+    // upload is refused as a duplicate of the old picture): the rename goes back, deletes, and finishes.
+    let name = format!("renamed_{run}.png");
+    let stop = |step| cimx::rename::Options { stop_after: Some(step) };
+    cimx::rename::rename(&client, &state, &picture, &name, stop(cimx::rename::Step::Held)).await.unwrap();
+    assert!(client.asset_details(&picture).await.is_ok(), "held, not deleted yet");
+    let journal_path = state.join("renames").join(format!("{picture}.json"));
+    let mut journal: serde_json::Value = serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    journal["step"] = serde_json::json!("purged");
+    std::fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let new_id = cimx::rename::rename(&client, &state, &picture, &name, cimx::rename::Options::default()).await.unwrap();
+    assert_ne!(new_id, picture);
+    assert!(matches!(client.asset_details(&picture).await, Err(immich_api::ApiError::NotFound)), "the old picture is gone for good");
+    let after = client.asset_details(&new_id).await.unwrap();
+    assert_eq!(after.original_file_name, name);
+    let carried = cimx::rename::record(&client, &new_id).await.unwrap();
+    assert_eq!(cimx::rename::compare(&before, &carried, &picture, &new_id), Vec::<String>::new(), "everything carried");
+    let link_after = client.shared_link(&link.id).await.unwrap();
+    assert_eq!((link_after.key.expose(), link_after.slug.as_deref()), (link.key.expose(), link.slug.as_deref()), "the share link keeps its key and slug");
+    assert!(link_after.assets.iter().any(|asset| asset.id == new_id));
+    assert!(cimx::rename::unfinished(&state).is_empty());
+
+    // Stopped after the delete, before the upload: the rename resumes from the held original.
+    let second = upload(&client, &run, "second").await;
+    settle(&client).await;
+    client.update_asset(&second, &AssetChanges { description: Some("Words to keep.".into()), ..AssetChanges::default() }).await.unwrap();
+    settle(&client).await;
+    let second_before = cimx::rename::record(&client, &second).await.unwrap();
+    let second_name = format!("second_{run}.png");
+    cimx::rename::rename(&client, &state, &second, &second_name, stop(cimx::rename::Step::Deleted)).await.unwrap();
+    assert_eq!(cimx::rename::unfinished(&state).len(), 1, "journalled as unfinished");
+    let second_new = cimx::rename::rename(&client, &state, &second, &second_name, cimx::rename::Options::default()).await.unwrap();
+    let second_after = cimx::rename::record(&client, &second_new).await.unwrap();
+    assert_eq!(cimx::rename::compare(&second_before, &second_after, &second, &second_new), Vec::<String>::new());
+    assert_eq!(second_after.description.as_deref(), Some("Words to keep."));
 }

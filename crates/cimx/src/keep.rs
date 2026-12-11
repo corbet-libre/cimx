@@ -352,7 +352,7 @@ album = "Recents"
         let address = listener.local_addr().unwrap();
         // Nothing answers on port 9: the passes fail at once, which the helper logs and survives.
         let client = immich_api::Client::new("http://127.0.0.1:9", None, "cimx-tests").unwrap();
-        let helper = tokio::spawn(serve(listener, client, Declaration::parse(DECLARATION).unwrap(), std::time::Duration::from_millis(300), None));
+        let helper = tokio::spawn(serve(listener, client, Declaration::parse(DECLARATION).unwrap(), std::time::Duration::from_millis(300), None, None));
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         stream.write_all(b"POST / HTTP/1.1\r\nHost: keeper\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
         let mut answer = String::new();
@@ -424,14 +424,35 @@ pub async fn describe_pass(client: &immich_api::Client, declaration: &Declaratio
 /// more pass after it. With a describer, each keeper pass is followed by a describing pass under the daily meter. It
 /// ends after `idle` without a request and without a pass, so it holds nothing while unused; there is no timer: a day
 /// without any event leaves the backlog waiting until the next one.
-pub async fn serve(listener: tokio::net::TcpListener, client: immich_api::Client, declaration: Declaration, idle: std::time::Duration, describer: Option<std::sync::Arc<Describer>>) {
+///
+/// With a rename state folder, `POST /rename` with `{"id": ..., "name": ...}` renames a picture for real
+/// ([`crate::rename`]): the preflight is answered at once (`202` accepted, `409` with the reason when something would be
+/// lost), the rename runs after it, one at a time; every wake first resumes the renames a stop left unfinished.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    client: immich_api::Client,
+    declaration: Declaration,
+    idle: std::time::Duration,
+    describer: Option<std::sync::Arc<Describer>>,
+    renames: Option<std::path::PathBuf>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let wanted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut running: Option<tokio::task::JoinHandle<()>> = None;
+    let one_at_a_time = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     loop {
         if running.as_ref().is_none_or(|task| task.is_finished()) && wanted.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            let (client, declaration, describer) = (client.clone(), declaration.clone(), describer.clone());
+            let (client, declaration, describer, renames, lock) = (client.clone(), declaration.clone(), describer.clone(), renames.clone(), one_at_a_time.clone());
             running = Some(tokio::spawn(async move {
+                if let Some(state) = &renames {
+                    let _held = lock.lock().await;
+                    for journal in crate::rename::unfinished(state) {
+                        match crate::rename::rename(&client, state, &journal.old_id, &journal.new_name, crate::rename::Options::default()).await {
+                            Ok(new_id) => log::info!("rename resumed: {} -> {new_id} ({})", journal.old_id, journal.new_name),
+                            Err(error) => log::warn!("rename of {} not finished: {error}", journal.old_id),
+                        }
+                    }
+                }
                 match pass(&client, &declaration, true).await {
                     Ok(done) => log::info!("keeper pass: {}", serde_json::to_string(&done).unwrap_or_default()),
                     Err(error) => log::warn!("keeper pass failed: {error}"),
@@ -451,20 +472,40 @@ pub async fn serve(listener: tokio::net::TcpListener, client: immich_api::Client
         match tokio::time::timeout(wait, listener.accept()).await {
             Ok(Ok((mut stream, _))) => {
                 wanted.store(true, std::sync::atomic::Ordering::SeqCst);
+                let (client, renames, lock) = (client.clone(), renames.clone(), one_at_a_time.clone());
                 tokio::spawn(async move {
                     let mut buffer = vec![0u8; 65536];
                     let mut read = 0;
-                    // The request is read up to its headers' end and answered; its body (the event) is not needed.
+                    // The request is read up to its headers' end (and, for a rename, its body); an event's body is not
+                    // needed.
+                    let mut end = None;
                     while read < buffer.len() {
                         match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buffer[read..])).await {
                             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                             Ok(Ok(count)) => read += count,
                         }
-                        if buffer[..read].windows(4).any(|window| window == b"\r\n\r\n") {
-                            break;
+                        if end.is_none() {
+                            end = buffer[..read].windows(4).position(|window| window == b"\r\n\r\n").map(|at| at + 4);
+                        }
+                        if let Some(end) = end {
+                            if !buffer.starts_with(b"POST /rename") || read >= end + content_length(&buffer[..end]) {
+                                break;
+                            }
                         }
                     }
-                    let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    let answer = match (buffer.starts_with(b"POST /rename"), &renames, end) {
+                        (true, Some(state), Some(end)) => rename_request(&client, state, &lock, &buffer[end..read]).await,
+                        (true, _, _) => (404, "{\"refused\":\"this helper does not rename\"}".to_owned()),
+                        _ => (202, String::new()),
+                    };
+                    let reason = match answer.0 {
+                        202 => "Accepted",
+                        404 => "Not Found",
+                        409 => "Conflict",
+                        _ => "Bad Request",
+                    };
+                    let head = format!("HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.0, answer.1.len());
+                    let _ = stream.write_all(format!("{head}{}", answer.1).as_bytes()).await;
                     let _ = stream.shutdown().await;
                 });
             }
@@ -476,6 +517,36 @@ pub async fn serve(listener: tokio::net::TcpListener, client: immich_api::Client
 }
 
 /// The listening socket systemd passed (`LISTEN_FDS`, for this process), if any.
+fn content_length(head: &[u8]) -> usize {
+    String::from_utf8_lossy(head)
+        .lines()
+        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|value| value.trim().parse().ok()))
+        .unwrap_or(0)
+}
+
+/// A rename asked for over the socket: the preflight answered now, the rename run after it.
+async fn rename_request(client: &immich_api::Client, state: &std::path::Path, lock: &std::sync::Arc<tokio::sync::Mutex<()>>, body: &[u8]) -> (u16, String) {
+    let Ok(asked) = serde_json::from_slice::<serde_json::Value>(body) else { return (400, "{\"refused\":\"the body is no JSON\"}".to_owned()) };
+    let (Some(id), Some(name)) = (asked["id"].as_str().map(str::to_owned), asked["name"].as_str().map(str::to_owned)) else {
+        return (400, "{\"refused\":\"id and name are needed\"}".to_owned());
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(30), crate::rename::preflight(client, &id, &name)).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(refusal))) => return (409, serde_json::json!({"refused": refusal.0}).to_string()),
+        Ok(Err(error)) => return (409, serde_json::json!({"refused": format!("the preflight failed: {error}")}).to_string()),
+        Err(_) => return (409, "{\"refused\":\"the preflight took too long\"}".to_owned()),
+    }
+    let (client, state, lock) = (client.clone(), state.to_owned(), lock.clone());
+    tokio::spawn(async move {
+        let _held = lock.lock().await;
+        match crate::rename::rename(&client, &state, &id, &name, crate::rename::Options::default()).await {
+            Ok(new_id) => log::info!("renamed {id} -> {new_id} ({name})"),
+            Err(error) => log::warn!("rename of {id} not finished: {error}"),
+        }
+    });
+    (202, "{\"accepted\":true}".to_owned())
+}
+
 pub fn socket_from_systemd() -> Option<std::net::TcpListener> {
     let for_us = std::env::var("LISTEN_PID").ok()?.parse::<u32>().ok()? == std::process::id();
     let count: u32 = std::env::var("LISTEN_FDS").ok()?.parse().ok()?;

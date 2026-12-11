@@ -107,6 +107,20 @@ enum Command {
         /// folder (the hosted endpoint's CLOUDFLARE_ACCOUNT_ID and WORKERS_AI_TOKEN from the environment).
         #[arg(long, requires = "serve")]
         describe: Option<PathBuf>,
+        /// With --serve: rename pictures for real on `POST /rename`, journalled in this state folder.
+        #[arg(long, requires = "serve")]
+        renames: Option<PathBuf>,
+    },
+    /// Give a picture a new name for real: it is deleted for good and uploaded again under the name, with everything
+    /// attached carried over and compared; refused when something would be lost. A dry run says whether it may be
+    /// renamed and what would be carried; --apply renames (or resumes a rename a stop left unfinished).
+    Name {
+        asset_id: String,
+        new_name: String,
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        apply: bool,
     },
     /// List pictures and albums whose tags keep them out of the tree; with --state, an untagged picture the classifier
     /// was not sure of is listed as needing it, with its best category.
@@ -227,7 +241,7 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Command::Keep { serve, dry_run, listen, idle, describe } => {
+        Command::Keep { serve, dry_run, listen, idle, describe, renames } => {
             if !serve {
                 let done = runtime.block_on(cimx::keep::pass(&client, &declaration, !dry_run))?;
                 println!("{}", serde_json::to_string_pretty(&done)?);
@@ -252,7 +266,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             runtime.block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener)?;
-                cimx::keep::serve(listener, client.clone(), declaration.clone(), std::time::Duration::from_secs(idle), describer).await;
+                cimx::keep::serve(listener, client.clone(), declaration.clone(), std::time::Duration::from_secs(idle), describer, renames).await;
                 Ok::<_, anyhow::Error>(())
             })?;
         }
@@ -272,6 +286,21 @@ fn run(cli: Cli) -> Result<()> {
                     println!("{verb} {tag}");
                 }
                 eprintln!("{} of {} declared tags missing{}", missing.len(), declaration.tags().len(), if apply { "" } else { " (dry run; --apply to create)" });
+            }
+        }
+        Command::Name { asset_id, new_name, state, apply } => {
+            if apply {
+                let new_id = runtime.block_on(cimx::rename::rename(&client, &state, &asset_id, &new_name, cimx::rename::Options::default()))?;
+                println!("{new_id}");
+            } else {
+                match runtime.block_on(cimx::rename::preflight(&client, &asset_id, &new_name))? {
+                    Err(refusal) => bail!("refused: {refusal}"),
+                    Ok(()) => {
+                        let snapshot = runtime.block_on(cimx::rename::record(&client, &asset_id))?;
+                        println!("{}", serde_json::to_string_pretty(&snapshot)?);
+                        eprintln!("may be renamed; the record above is carried over (dry run; --apply to rename)");
+                    }
+                }
             }
         }
         Command::Hunt { state } => {
