@@ -42,6 +42,7 @@ pub mod memory; // on-this-day memories and their Assets
 pub mod notification; // the web app's notifications
 pub mod partner; // partners who share their libraries
 pub mod person; // people, hidden ones included: naming, merging, faces moved between them
+pub mod raw; // any endpoint, the answer as JSON
 pub mod place; // countries and cities from search suggestions
 pub mod retry; // bounded retries honouring `Retry-After`
 pub mod search; // metadata search in the v3.2 dialect, with cursor paging

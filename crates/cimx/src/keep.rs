@@ -72,6 +72,16 @@ pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
                 }
             }
         }
+        // A picture already in a source album's category gets that source's level values too, should they be missing
+        // (a write the Gallery lost, or a tag taken off by hand that the source still says).
+        let said: Vec<String> = declaration
+            .source_albums
+            .iter()
+            .filter(|source| source.category.as_ref().is_some_and(|category| tags.contains(category)))
+            .filter(|source| library.albums.iter().any(|album| album.name == source.album && album.asset_ids.contains(id)))
+            .flat_map(|source| source.tags.iter().cloned())
+            .collect();
+        tags.extend(said);
         complete(declaration, picture, &mut tags);
         for tag in tags.difference(&picture.tags) {
             plan.tag.entry(tag.clone()).or_default().insert(id.clone());
@@ -301,7 +311,7 @@ album = "Recents"
     #[test]
     fn source_albums_say_where_a_picture_came_from_before_its_metadata_does() {
         let declaration = Declaration::parse(SOURCES).unwrap();
-        let everyone = ["chat", "ours", "shot", "saved", "plain"];
+        let everyone = ["chat", "ours", "shot", "saved", "plain", "lost"];
         let library = Library {
             pictures: [
                 picture("chat", "IMG_1.jpg", Some("Some Camera"), &[]),
@@ -309,11 +319,12 @@ album = "Recents"
                 picture("shot", "IMG_2.PNG", None, &[]),
                 picture("saved", "IMG_3.JPG", Some("Some Camera"), &[]),
                 picture("plain", "IMG_4.JPG", Some("Some Camera"), &[]),
+                picture("lost", "IMG_5.jpg", None, &["chat", "2026", "03"]),
             ]
             .into_iter()
             .collect(),
             albums: vec![
-                system_album("WhatsApp", &["chat"]),
+                system_album("WhatsApp", &["chat", "lost"]),
                 system_album("Captured by Me", &["ours"]),
                 system_album("Screenshots", &["shot"]),
                 system_album("Recently Saved", &["saved"]),
@@ -327,6 +338,7 @@ album = "Recents"
         assert_eq!(tags_given(&plan, "shot"), ["03", "2026", "phone", "screenshots"]);
         assert!(tags_given(&plan, "saved").is_empty(), "saved, not ours: left to the classifier, not to the camera rule");
         assert_eq!(tags_given(&plan, "plain"), ["2026", "photos"], "in no signalling album: the camera rule");
+        assert_eq!(tags_given(&plan, "lost"), ["whatsapp"], "a level value the source says, lost or taken off, comes back");
         let after = build(&declaration, &plan.applied(&library));
         assert!(after.listings.values().all(|listing| listing.folders.iter().all(|folder| !folder.key.starts_with("a:"))), "source albums are never folders");
         assert!(after.findings.iter().all(|finding| !matches!(finding, Finding::AlbumUnplaced { .. } | Finding::AlbumStretches { .. })), "nor findings");

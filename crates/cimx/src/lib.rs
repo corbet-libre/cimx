@@ -12,5 +12,6 @@ pub mod gallery;
 pub mod keep;
 pub mod layout;
 pub mod meter;
+pub mod rename;
 pub mod stack;
 pub mod status;
