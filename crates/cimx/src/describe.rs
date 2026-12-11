@@ -366,7 +366,7 @@ impl Endpoints {
         let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build()?;
         let request = match (endpoint, &self.local, &self.workers) {
             (Endpoint::Local, Some(local), _) => {
-                // The local model answers in seconds; a call that hangs is cut at 60 s and tried once more.
+                // A call that fails or hangs (cut at 60 s) is tried once more.
                 let mut body = body.clone();
                 body["model"] = json!(local.model);
                 return match http.post(&local.url).json(&body).send().await.and_then(reqwest::Response::error_for_status) {
@@ -379,7 +379,15 @@ impl Endpoints {
             }
             _ => anyhow::bail!("the endpoint {endpoint:?} is not configured"),
         };
-        Ok(request.send().await?.error_for_status()?.json().await?)
+        // A call that fails or hangs (cut at 60 s) is tried once more.
+        let again = request.try_clone();
+        match request.send().await.and_then(reqwest::Response::error_for_status) {
+            Ok(answer) => Ok(answer.json().await?),
+            Err(error) => match again {
+                Some(again) => Ok(again.send().await?.error_for_status()?.json().await?),
+                None => Err(error.into()),
+            },
+        }
     }
 }
 
