@@ -271,7 +271,7 @@ async fn the_keeper_tags_by_rules_fills_complete_folders_and_places_strays_and_i
         .await
         .unwrap();
 
-    let done = cimx::keep::pass(&client, &declaration).await.unwrap();
+    let done = cimx::keep::pass(&client, &declaration, true).await.unwrap();
     assert!(done.pictures_tagged >= 2, "{done:?}");
     cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
     let library = read_library(&client, false).await.unwrap();
@@ -307,7 +307,7 @@ async fn stacking_and_describing_dry_runs_read_and_plan_but_write_nothing() {
     assert_eq!(stacks.made, 0, "a dry run makes no stack");
     let state = std::env::temp_dir().join(format!("cimx-contract-describe-{run}"));
     let endpoints = cimx::describe::Endpoints { order: declaration.describe.endpoints.clone(), local: None, workers: None };
-    let planned = cimx::describe::run(&client, &declaration, &state, 5, &endpoints, false).await.unwrap();
+    let planned = cimx::describe::run(&client, &declaration, &state, 5, &endpoints, cimx::describe::Mode::Plan, false).await.unwrap();
     assert!(planned.items.len() >= 2 && planned.items.iter().all(|item| item.status == "planned" && item.estimate > 0.0), "{planned:?}");
     assert_eq!(planned.used_today, 0.0, "nothing was spent");
     assert!(cimx::describe::described(&state).is_empty(), "nothing marked as described");

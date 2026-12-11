@@ -348,12 +348,16 @@ impl Endpoints {
     }
 
     async fn call(&self, endpoint: Endpoint, body: &Value) -> anyhow::Result<Value> {
-        let http = reqwest::Client::new();
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build()?;
         let request = match (endpoint, &self.local, &self.workers) {
             (Endpoint::Local, Some(local), _) => {
+                // The local model answers in seconds; a call that hangs is cut at 60 s and tried once more.
                 let mut body = body.clone();
                 body["model"] = json!(local.model);
-                http.post(&local.url).json(&body)
+                return match http.post(&local.url).json(&body).send().await.and_then(reqwest::Response::error_for_status) {
+                    Ok(answer) => Ok(answer.json().await?),
+                    Err(_) => Ok(http.post(&local.url).json(&body).send().await?.error_for_status()?.json().await?),
+                };
             }
             (Endpoint::Workers, _, Some(workers)) => {
                 http.post(format!("https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{MODEL}", workers.account)).bearer_auth(&workers.token).json(body)
@@ -364,7 +368,16 @@ impl Endpoints {
     }
 }
 
-/// One picture of a run: planned (dry run), not sent (its profile keeps it from the model), or done.
+/// What a run does: plan only (no model call, no write), preview (the free local model only, nothing written), or
+/// apply (the declared endpoints, results written).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Plan,
+    Preview,
+    Apply,
+}
+
+/// One picture of a run: planned (dry run), not sent (its profile keeps it from the model), previewed, or done.
 #[derive(Debug, Clone, Serialize)]
 pub struct Item {
     pub id: String,
@@ -378,6 +391,11 @@ pub struct Item {
     pub members: usize,
     pub status: String,
     pub neurons: f64,
+    /// With a model's answer: the description written (or that would be), the name's parts and the name.
+    pub description: Option<String>,
+    pub parts: BTreeMap<String, String>,
+    pub name: Option<String>,
+    pub seconds: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -399,7 +417,8 @@ pub fn described(state: &Path) -> BTreeSet<String> {
 
 /// Describe up to `limit` pictures, newest taken first, within the meter. Without `provider` it is a dry run: it
 /// reads the Gallery and plans, and makes no call to the provider and writes nothing.
-pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: &Path, limit: usize, endpoints: &Endpoints, apply: bool) -> anyhow::Result<Run> {
+/// With `spread`, the `limit` pictures are taken in turn from each category, so a sample shows every category there is.
+pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: &Path, limit: usize, endpoints: &Endpoints, mode: Mode, spread: bool) -> anyhow::Result<Run> {
     let settings = &declaration.describe;
     let meter = Meter::new(state, f64::from(settings.neurons_per_day));
     let library = crate::gallery::read_library(client, false).await?;
@@ -427,10 +446,29 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
     stills.sort_by(|left, right| right.local_date_time.cmp(&left.local_date_time).then_with(|| left.id.cmp(&right.id)));
     let mut run = Run { waiting: stills.len(), used_today: meter.used_today(), ceiling: meter.ceiling(), items: Vec::new() };
     let mut planned = run.used_today;
-    for asset in stills.into_iter().take(limit) {
-        let tags = library.pictures.get(&asset.id).map(|picture| picture.tags.clone()).unwrap_or_default();
+    let tags_of = |id: &str| library.pictures.get(id).map(|picture| picture.tags.clone()).unwrap_or_default();
+    let found_of = |asset: &immich_api::Asset| category_of(declaration, &tags_of(&asset.id), &asset.original_file_name, crate::gallery::camera_of(asset).as_deref());
+    let chosen: Vec<immich_api::Asset> = if spread {
+        let mut by_category: BTreeMap<String, std::collections::VecDeque<immich_api::Asset>> = BTreeMap::new();
+        for asset in stills {
+            by_category.entry(found_of(&asset).unwrap_or_else(|| "unknown".to_owned())).or_default().push_back(asset);
+        }
+        let mut chosen = Vec::new();
+        while chosen.len() < limit && by_category.values().any(|queue| !queue.is_empty()) {
+            for queue in by_category.values_mut() {
+                if chosen.len() < limit {
+                    chosen.extend(queue.pop_front());
+                }
+            }
+        }
+        chosen
+    } else {
+        stills.into_iter().take(limit).collect()
+    };
+    for asset in chosen {
+        let tags = tags_of(&asset.id);
         let camera = crate::gallery::camera_of(&asset);
-        let found = category_of(declaration, &tags, &asset.original_file_name, camera.as_deref());
+        let found = found_of(&asset);
         let category_from = match &found {
             Some(category) if tags.contains(category) => "tag",
             Some(_) => "rule",
@@ -448,6 +486,10 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             members: members.get(&asset.id).map_or(0, Vec::len),
             status: "planned".to_owned(),
             neurons: 0.0,
+            description: None,
+            parts: BTreeMap::new(),
+            name: None,
+            seconds: 0.0,
         };
         if !profile.model {
             item.status = "not-sent".to_owned();
@@ -463,7 +505,7 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
         };
         item.text_only = profile.text_only_from.is_some_and(|least| facts.text.chars().count() >= least);
         item.estimate = estimate(&profile, &facts, !item.text_only);
-        if !apply {
+        if mode == Mode::Plan {
             if item.endpoint == Some(Endpoint::Workers) && planned + item.estimate > run.ceiling {
                 break;
             }
@@ -492,8 +534,10 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             neurons: 0.0,
             at: Utc::now().to_rfc3339(),
         };
-        // The declared endpoints in order; a local one that does not answer hands over to the next.
-        'endpoints: for endpoint in endpoints.order.iter().copied() {
+        // The declared endpoints in order; a local one that does not answer hands over to the next. A preview uses
+        // only the free local one.
+        let started = std::time::Instant::now();
+        'endpoints: for endpoint in endpoints.order.iter().copied().filter(|endpoint| mode == Mode::Apply || *endpoint == Endpoint::Local) {
             for strict in [true, false] {
                 let reservation = match endpoint {
                     Endpoint::Workers if endpoints.workers.is_some() => match meter.reserve(&format!("{}-{}", asset.id, record.attempts), item.estimate)? {
@@ -533,6 +577,15 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
                     continue 'endpoints;
                 }
             }
+        }
+        item.seconds = started.elapsed().as_secs_f64();
+        item.description = record.answer.as_ref().map(|answer| render(&profile.description, answer));
+        item.parts = record.parts.clone();
+        item.name = record.name.clone();
+        if mode == Mode::Preview {
+            item.status = if record.status == "ok" { "previewed".to_owned() } else { record.status.clone() };
+            run.items.push(item);
+            continue;
         }
         if record.attempts == 0 {
             break; // the meter is full for today

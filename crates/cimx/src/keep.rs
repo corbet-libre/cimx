@@ -236,22 +236,29 @@ pub struct Pass {
     pub tags_added: usize,
     /// The hunt's counts by fault after the pass.
     pub left: std::collections::BTreeMap<String, usize>,
+    /// Per tag, how many pictures get it.
+    pub added: std::collections::BTreeMap<String, usize>,
+    /// Whether the tags were put on (`false`: a dry run).
+    pub applied: bool,
 }
 
-/// One pass: read the whole library, add the tags of the plan, count what is left.
-pub async fn pass(client: &immich_api::Client, declaration: &Declaration) -> Result<Pass, immich_api::ApiError> {
+/// One pass: read the whole library, add the tags of the plan (unless `apply` is false: a dry run), count what is
+/// left.
+pub async fn pass(client: &immich_api::Client, declaration: &Declaration, apply: bool) -> Result<Pass, immich_api::ApiError> {
     let library = crate::gallery::read_library(client, true).await?;
     let plan = plan(declaration, &library);
-    if !plan.tag.is_empty() {
+    if apply && !plan.tag.is_empty() {
         crate::gallery::wait_for_metadata(client, std::time::Duration::from_secs(120)).await;
+        crate::gallery::add_tags(client, &plan).await?;
     }
-    crate::gallery::add_tags(client, &plan).await?;
     let after = build(declaration, &plan.applied(&library));
     let pictures: BTreeSet<&String> = plan.tag.values().flatten().collect();
     Ok(Pass {
         pictures_tagged: pictures.len(),
         tags_added: plan.tag.values().map(BTreeSet::len).sum(),
         left: crate::status::hunt_counts(&after.findings),
+        added: plan.tag.iter().map(|(tag, ids)| (tag.clone(), ids.len())).collect(),
+        applied: apply,
     })
 }
 
@@ -266,7 +273,7 @@ pub async fn serve(listener: tokio::net::TcpListener, client: immich_api::Client
         if running.as_ref().is_none_or(|task| task.is_finished()) && wanted.swap(false, std::sync::atomic::Ordering::SeqCst) {
             let (client, declaration) = (client.clone(), declaration.clone());
             running = Some(tokio::spawn(async move {
-                match pass(&client, &declaration).await {
+                match pass(&client, &declaration, true).await {
                     Ok(done) => log::info!("keeper pass: {}", serde_json::to_string(&done).unwrap_or_default()),
                     Err(error) => log::warn!("keeper pass failed: {error}"),
                 }

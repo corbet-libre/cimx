@@ -69,6 +69,12 @@ enum Command {
         state: PathBuf,
         #[arg(long, default_value_t = 25)]
         limit: usize,
+        /// Call the free local endpoint only and write nothing: shows descriptions and names.
+        #[arg(long, conflicts_with = "apply")]
+        preview: bool,
+        /// Take the pictures in turn from each category.
+        #[arg(long)]
+        spread: bool,
         #[arg(long)]
         apply: bool,
     },
@@ -85,6 +91,9 @@ enum Command {
     Keep {
         #[arg(long)]
         serve: bool,
+        /// List the tags it would add; put none on.
+        #[arg(long)]
+        dry_run: bool,
         /// Without a socket from systemd: the address to listen on.
         #[arg(long)]
         listen: Option<String>,
@@ -154,7 +163,7 @@ fn run(cli: Cli) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     match cli.command {
         Command::Check { .. } | Command::Status { .. } => unreachable!("answered above"),
-        Command::Describe { state, limit, apply } => {
+        Command::Describe { state, limit, preview, spread, apply } => {
             let workers = match (std::env::var("CIMX_CF_ACCOUNT"), std::env::var("CIMX_CF_TOKEN_FILE")) {
                 (Ok(account), Ok(file)) => {
                     let token = std::fs::read_to_string(&file).with_context(|| format!("cannot read {file}"))?.trim().to_owned();
@@ -166,10 +175,14 @@ fn run(cli: Cli) -> Result<()> {
             if apply && endpoints.first().is_none() {
                 bail!("no declared endpoint is configured");
             }
-            let done = runtime.block_on(cimx::describe::run(&client, &declaration, &state, limit, &endpoints, apply))?;
+            if preview && endpoints.local.is_none() {
+                bail!("a preview needs the local endpoint ([describe] local)");
+            }
+            let mode = if apply { cimx::describe::Mode::Apply } else if preview { cimx::describe::Mode::Preview } else { cimx::describe::Mode::Plan };
+            let done = runtime.block_on(cimx::describe::run(&client, &declaration, &state, limit, &endpoints, mode, spread))?;
             println!("{}", serde_json::to_string_pretty(&done)?);
             if !apply {
-                eprintln!("dry run: no call to the provider, nothing written");
+                eprintln!("{}", if preview { "preview: the local model only, nothing written" } else { "dry run: no model call, nothing written" });
             }
         }
         Command::Names { state, apply } => {
@@ -202,9 +215,9 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Command::Keep { serve, listen, idle } => {
+        Command::Keep { serve, dry_run, listen, idle } => {
             if !serve {
-                let done = runtime.block_on(cimx::keep::pass(&client, &declaration))?;
+                let done = runtime.block_on(cimx::keep::pass(&client, &declaration, !dry_run))?;
                 println!("{}", serde_json::to_string_pretty(&done)?);
                 return Ok(());
             }
