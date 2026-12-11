@@ -177,7 +177,7 @@ pub fn build(declaration: &Declaration, library: &Library) -> Layout {
                     folder: folder.name.clone(),
                     missing: missing.to_owned(),
                 }),
-                Ok(paths) if folder.complete && paths.iter().any(|path| path.len() < folder.levels.len()) => {
+                Ok(paths) if folder.complete && folder.gaps == GapMode::Strict && paths.iter().any(|path| path.len() < folder.levels.len()) => {
                     let depth = paths.iter().map(Vec::len).min().unwrap_or(0);
                     layout.findings.push(Finding::Incomplete {
                         asset_id: asset_id.clone(),

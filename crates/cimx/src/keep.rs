@@ -83,11 +83,13 @@ fn complete(declaration: &Declaration, picture: &Picture, tags: &mut BTreeSet<St
                 }),
                 None => None,
             };
-            // Levels are filled in order: one it cannot read ends it, so no picture is left with a skipped level.
+            // Levels are filled in order: in a strict tree one it cannot read ends it, so no picture is left with a
+            // skipped level; in a skip tree it is passed over (photos: no theme, but its year).
             match value.filter(|value| kind.tags.contains(value)) {
                 Some(value) => {
                     tags.insert(value);
                 }
+                None if folder.gaps == crate::declaration::GapMode::Skip => {}
                 None => break,
             }
         }
@@ -208,6 +210,21 @@ camera = true
         let after = build(&declaration, &plan.applied(&library));
         assert_eq!(after.paths_of("flyer"), [vec!["f:ephemera".to_owned(), "t:2026".to_owned()]]);
         assert!(after.findings.iter().any(|finding| matches!(finding, Finding::Incomplete { missing, .. } if missing == "occasion")), "the occasion is left to describing");
+    }
+
+    #[test]
+    fn a_skip_tree_declared_complete_gets_the_levels_it_can_read() {
+        let declaration = Declaration::parse(
+            "[kinds.theme]\ntags = [\"travel\"]\n[kinds.year]\ntags = [\"2026\"]\nderive = \"year\"\n\
+             [[folders]]\nname = \"photos\"\nlevels = [\"theme\", \"year\"]\ngaps = \"skip\"\ncomplete = true\n",
+        )
+        .unwrap();
+        let library = Library { pictures: [picture("photo", "IMG_1.JPG", Some("Phone"), &["photos"])].into_iter().collect(), ..Library::default() };
+        let plan = plan(&declaration, &library);
+        assert_eq!(tags_given(&plan, "photo"), ["2026"]);
+        let after = build(&declaration, &plan.applied(&library));
+        assert_eq!(after.paths_of("photo"), [vec!["f:photos".to_owned(), "t:2026".to_owned()]]);
+        assert!(after.findings.is_empty(), "a skip tree is never incomplete: {:?}", after.findings);
     }
 
     #[tokio::test]
