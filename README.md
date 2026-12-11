@@ -217,7 +217,7 @@ words (the model answers `glass bowl`, never `glassbowl`), at most `part_words` 
 as a printed title; the name has at most `max_words`, lowercase ASCII words joined by `_` (umlauts and `ß` written
 out, other accents stripped, in the name only: the description keeps the text as it is). A word is left out when it
 is dropped, has a digit, repeats a stem already in the name, is the category's own word, or is not said in the same
-answer's caption or keywords (the Gallery's facts are not checked): that keeps garbage tokens out without a
+answer's caption or keywords (the Gallery's facts and printed text parts are not checked): that keeps garbage tokens out without a
 dictionary. A name shorter than `least_words` is filled from the keywords. The parts are kept in the record, so `cimx names` can compose
 every name again under changed rules without a model call (a dry run lists old and new; `--apply` writes the records).
 Descriptions come from the hosted model (`workers`), under the daily meter; the credential is read from

@@ -204,7 +204,7 @@ impl Context {
 /// words, at most `part_words` of them (a free text part, a printed title, is not cut), and the name has at most
 /// `max_words`. Words are lowercase ASCII joined by `_` (a hyphen splits words, unless the word is declared
 /// hyphenated). Left out: dropped words, words with a digit, a word not said in the answer's caption or keywords (the
-/// Gallery's facts excepted), a word whose stem is already in the name, and the category's own word. A name shorter
+/// Gallery's facts and the free text parts excepted), a word whose stem is already in the name, and the category's own word. A name shorter
 /// than `least_words` is filled from the keywords. `None` when nothing is known.
 pub fn compose(parts: &BTreeMap<String, String>, slots: &[Vec<String>], rules: &NameRules, context: &Context) -> Option<String> {
     let category = stem(&ascii(&context.category));
@@ -238,7 +238,9 @@ pub fn compose(parts: &BTreeMap<String, String>, slots: &[Vec<String>], rules: &
     for slot in slots {
         for part in slot {
             let Some(text) = parts.get(part) else { continue };
-            let checked = !crate::declaration::FACT_PARTS.contains(&part.as_str());
+            // The Gallery's facts and the printed text (a free text part, as printed) are not checked against the answer's
+            // own words: a caption in English rarely repeats a title printed in another language.
+            let checked = !crate::declaration::FACT_PARTS.contains(&part.as_str()) && !context.free_text.contains(part);
             let limit = if context.free_text.contains(part) { rules.max_words } else { rules.part_words };
             let mut taken = 0;
             for word in split(text) {
@@ -1069,6 +1071,10 @@ mod tests {
         assert_eq!(ascii("Straße"), "strasse");
         assert_eq!(ascii("café"), "cafe");
         assert_eq!([stem("memes"), stem("boxes"), stem("cities"), stem("kittens"), stem("glass"), stem("painted")], ["meme", "box", "city", "kitten", "glass", "paint"]);
+        // A printed title is kept as printed, though the caption paraphrases it (a real answer).
+        let printed = said("A flyer seeking 1600 apartments for employees of the planned office tower in Altstetten.", &["housing search", "real estate"], "ephemera", &["occasion", "place"]);
+        let flyer_parts = map(&[("occasion", "wohnungen für banker gesucht!"), ("type", "poster"), ("place", "altstetten")]);
+        assert_eq!(compose(&flyer_parts, &slots(&["occasion", "type", "place"]), &rules, &printed).as_deref(), Some("wohnungen_fuer_banker_gesucht"));
         // The Gallery's facts are not checked against the answer.
         let named = map(&[("people_named", "józsef"), ("subject", "glass bowl")]);
         assert_eq!(compose(&named, &slots(&["people_named", "subject"]), &rules, &bowl).as_deref(), Some("jozsef_glass_bowl"));
