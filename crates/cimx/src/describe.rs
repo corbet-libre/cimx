@@ -714,13 +714,18 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
                 }
             }
         }
-        item.seconds = started.elapsed().as_secs_f64();
-        item.neurons = record.neurons;
+        // The classifier's time and units, where it was asked, stay counted.
+        item.seconds += started.elapsed().as_secs_f64();
+        item.neurons += record.neurons;
         item.description = record.answer.as_ref().map(|answer| render(&profile.description, answer));
         item.parts = record.parts.clone();
         item.name = record.name.clone();
         if mode == Mode::Preview {
-            item.status = if record.status == "ok" { "previewed".to_owned() } else { record.status.clone() };
+            item.status = match (record.status.as_str(), record.attempts) {
+                ("ok", _) => "previewed".to_owned(),
+                (_, 0) => "meter-full".to_owned(),
+                (status, _) => status.to_owned(),
+            };
             run.items.push(item);
             continue;
         }
@@ -731,7 +736,6 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
         done.insert(asset.id.clone());
         crate::drive::write_durably(&done_file(state), &serde_json::to_vec(&done)?)?;
         item.status = record.status.clone();
-        item.neurons = record.neurons;
         run.items.push(item);
     }
     Ok(run)
