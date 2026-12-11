@@ -194,6 +194,11 @@ pub async fn preflight(client: &Client, id: &str, new_name: &str) -> anyhow::Res
     if details.kind == immich_api::AssetKind::Video && !client.faces(id).await.unwrap_or_default().is_empty() {
         return Ok(Err(Refusal("a video's faces may be hand-edited sightings, which nothing can recreate".to_owned())));
     }
+    if details.visibility != immich_api::Visibility::Timeline && !client.memories(&immich_api::MemoryFilter::default()).await?.is_empty() {
+        // The Gallery lists a memory's pictures from the timeline only: an archived or hidden picture's memories
+        // cannot be read, so they could not be carried.
+        return Ok(Err(Refusal("it is off the timeline, where its memories cannot be read".to_owned())));
+    }
     if !client.partners(&immich_api::PartnerDirection::SharedBy).await?.is_empty() {
         return Ok(Err(Refusal("the library is shared with a partner, whose own marks on it cannot be carried".to_owned())));
     }

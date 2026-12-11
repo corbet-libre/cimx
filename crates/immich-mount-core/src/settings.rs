@@ -77,6 +77,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { key: "updates.check", kind: Kind::Bool, description: "Tell me when a new version is out", default: "true" },
     Setting { key: "credential.file", kind: Kind::Path, description: "Headless only: a 0600 file holding the credential", default: "" },
     Setting { key: "layout.file", kind: Kind::Path, description: "A cimx declaration: the root shows its folders, laid out by tags", default: "" },
+    Setting { key: "layout.renamer", kind: Kind::Text, description: "The cimx helper that renames pictures for real (http://host:port/)", default: "" },
 ];
 
 /// The cache sizes the settings windows offer, in decimal units as the file managers count; any other size set in
@@ -130,6 +131,7 @@ pub const PANES: &[(&str, Pane)] = &[
     ("updates.check", Pane::General),
     ("credential.file", Pane::CommandLine),
     ("layout.file", Pane::CommandLine),
+    ("layout.renamer", Pane::CommandLine),
 ];
 
 /// A setting's pane.
@@ -261,6 +263,8 @@ pub struct Config {
     pub credential_file: Option<String>,
     /// A cimx declaration (`layout.file`): the root shows its folders instead of the sections.
     pub layout_file: Option<String>,
+    /// The cimx helper that renames pictures for real (`layout.renamer`).
+    pub layout_renamer: Option<String>,
 }
 
 impl Config {
@@ -315,6 +319,7 @@ impl Config {
             crosslink_hidden: optional("crosslink.hidden")?.unwrap_or_default(),
             credential_file: optional("credential.file")?,
             layout_file: optional("layout.file")?,
+            layout_renamer: optional("layout.renamer")?,
         })
     }
 }

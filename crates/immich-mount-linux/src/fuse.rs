@@ -653,6 +653,7 @@ fn errno_for_store(error: &StoreError) -> Errno {
         StoreError::Rejected(_) => Errno::ENOTSUP,
         StoreError::Source(source) => errno_for(source),
         StoreError::LocalFile(_) => Errno::EIO,
+        StoreError::Refused(_) => Errno::EPERM,
     }
 }
 
@@ -1377,8 +1378,15 @@ where
                         Err(errno) => return reply.error(errno),
                     };
                     let moved = match (&entry.kind, &entry.node) {
-                        // Renaming a file is not a move: its name is the picture's real name (a later stage).
-                        (EntryKind::File { .. }, _) if name != new_name => return reply.error(Errno::EPERM),
+                        // A new name is the picture's real name: the extension renames it for real (after the move, if
+                        // the folder changes too).
+                        (EntryKind::File { asset_id, .. }, _) if name != new_name => {
+                            let moved = if from == to { Ok(()) } else { extension.move_file(&from, asset_id, &to).await };
+                            match moved {
+                                Ok(()) => extension.rename_file(&to, asset_id, &new_name).await,
+                                Err(error) => Err(error),
+                            }
+                        }
                         (EntryKind::File { asset_id, .. }, _) => extension.move_file(&from, asset_id, &to).await,
                         (EntryKind::Folder, NodeKey::Extension(child)) => extension.move_folder(child, &to, &new_name).await,
                         _ => return reply.error(Errno::EPERM),

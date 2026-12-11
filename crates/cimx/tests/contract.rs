@@ -449,7 +449,6 @@ async fn a_rename_carries_everything_over_and_resumes_after_a_stop_at_any_step()
                 date_time_original: Some(taken),
                 latitude: Some(47.37),
                 longitude: Some(8.54),
-                visibility: Some(immich_api::Visibility::Archive),
                 ..AssetChanges::default()
             },
         )
@@ -530,11 +529,19 @@ async fn a_rename_carries_everything_over_and_resumes_after_a_stop_at_any_step()
     assert!(link_after.assets.iter().any(|asset| asset.id == new_id));
     assert!(cimx::rename::unfinished(&state).is_empty());
 
-    // Stopped after the delete, before the upload: the rename resumes from the held original.
+    // Stopped after the delete, before the upload: the rename resumes from the held original. This picture is
+    // archived: refused while any memory exists (its memories cannot be read off the timeline), carried once none does.
     let second = upload(&client, &run, "second").await;
     settle(&client).await;
-    client.update_asset(&second, &AssetChanges { description: Some("Words to keep.".into()), ..AssetChanges::default() }).await.unwrap();
+    client
+        .update_asset(&second, &AssetChanges { description: Some("Words to keep.".into()), visibility: Some(immich_api::Visibility::Archive), ..AssetChanges::default() })
+        .await
+        .unwrap();
     settle(&client).await;
+    assert!(cimx::rename::preflight(&client, &second, "x.png").await.unwrap().is_err(), "archived, and a memory exists");
+    for existing in client.memories(&immich_api::MemoryFilter::default()).await.unwrap() {
+        client.raw_json("DELETE", &["memories", &existing.id], &[], None).await.unwrap();
+    }
     let second_before = cimx::rename::record(&client, &second).await.unwrap();
     let second_name = format!("second_{run}.png");
     cimx::rename::rename(&client, &state, &second, &second_name, stop(cimx::rename::Step::Deleted)).await.unwrap();
@@ -543,4 +550,5 @@ async fn a_rename_carries_everything_over_and_resumes_after_a_stop_at_any_step()
     let second_after = cimx::rename::record(&client, &second_new).await.unwrap();
     assert_eq!(cimx::rename::compare(&second_before, &second_after, &second, &second_new), Vec::<String>::new());
     assert_eq!(second_after.description.as_deref(), Some("Words to keep."));
+    assert_eq!(second_after.visibility, Some(serde_json::json!("archive")), "the visibility carried");
 }

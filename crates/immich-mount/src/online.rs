@@ -451,7 +451,12 @@ pub fn daemon(paths: &Paths) -> Result<Option<StopReason>> {
     // A cimx declaration lays the root out by tags (`layout.file`); a declaration that does not hold stops the start.
     let extension = match config.layout_file.as_deref() {
         // Its empty albums and its outbox are kept with the account's data, not in a cache that may be cleared.
-        Some(file) => Some(cimx::drive::extension(&paths.expand(file), client.clone(), &paths.data_directory.join("cimx").join(account_name(&client)))?),
+        Some(file) => Some(cimx::drive::extension(
+            &paths.expand(file),
+            client.clone(),
+            &paths.data_directory.join("cimx").join(account_name(&client)),
+            config.layout_renamer.clone(),
+        )?),
         None => None,
     };
     let source = Arc::new(ImmichSource::new(client));

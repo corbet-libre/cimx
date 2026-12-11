@@ -870,6 +870,9 @@ pub enum StoreError {
     Source(SourceError),
     #[error("the local file: {0}")]
     LocalFile(String),
+    /// Refused, with the reason (a rename that would lose something, or no one to do it).
+    #[error("refused: {0}")]
+    Refused(String),
 }
 
 /// Lays out the tree below the root from the library, in place of the sections, and may take files and folders.
@@ -912,6 +915,11 @@ pub trait TreeExtension: Send + Sync {
         Box::pin(async { Err(StoreError::NotHere) })
     }
     /// Move the picture `asset_id` from the folder at `from` into the folder at `to`.
+    /// Give the picture `asset_id`, listed in `path`, the file name `name` for real. `NotHere` where the extension does
+    /// not rename pictures.
+    fn rename_file<'a>(&'a self, _path: &'a [String], _asset_id: &'a str, _name: &'a str) -> futures_util::future::BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async { Err(StoreError::NotHere) })
+    }
     fn move_file<'a>(&'a self, _from: &'a [String], _asset_id: &'a str, _to: &'a [String]) -> futures_util::future::BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async { Err(StoreError::NotHere) })
     }

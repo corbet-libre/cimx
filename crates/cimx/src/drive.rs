@@ -41,9 +41,13 @@ const METADATA_WAIT: Duration = Duration::from_secs(120);
 const FRESHNESS: Duration = Duration::from_secs(10 * 60);
 
 /// The extension the mount's tree is given for `layout.file`; `state` holds the empty albums and the outbox.
-pub fn extension(declaration_file: &Path, client: Client, state: &Path) -> anyhow::Result<Arc<dyn TreeExtension>> {
+pub fn extension(declaration_file: &Path, client: Client, state: &Path, renamer: Option<String>) -> anyhow::Result<Arc<dyn TreeExtension>> {
     let declaration = Declaration::read(declaration_file)?;
-    Ok(Arc::new(Drive::new(declaration, client, state)?))
+    let mut drive = Drive::new(declaration, client, state)?;
+    if let Some(inner) = Arc::get_mut(&mut drive.inner) {
+        inner.renamer = renamer.filter(|address| !address.is_empty());
+    }
+    Ok(Arc::new(drive))
 }
 
 /// The library laid out.
@@ -82,6 +86,8 @@ struct Inner {
     known: Mutex<BTreeMap<String, String>>,
     state: PathBuf,
     client: Client,
+    /// The helper that renames pictures for real (`layout.renamer`); without it a new file name is refused.
+    renamer: Option<String>,
     uploader: ImmichSource,
     built: Mutex<Option<(Instant, Arc<Built>)>>,
     /// One read of the library at a time; visits during it wait for it.
@@ -112,6 +118,7 @@ impl Drive {
                 state: state.to_path_buf(),
                 declared: declaration,
                 client,
+                renamer: None,
                 built: Mutex::new(None),
                 reading: tokio::sync::Mutex::new(()),
                 pending_file,
@@ -443,6 +450,32 @@ impl Inner {
 
     /// Move a picture: the tags of the old folder's path that the new one lacks come off, the new one's go on; an
     /// album folder's membership goes with it.
+    /// A new file name for a picture: asked of the helper next to the Gallery, which answers the preflight at once and
+    /// renames after it (the tree shows the new name once the library is read again). Refused with the helper's reason,
+    /// and refused while no helper is set or it cannot be reached, so nothing is left half done.
+    async fn rename_file(&self, asset_id: &str, name: &str) -> Result<(), StoreError> {
+        let Some(address) = &self.renamer else {
+            return Err(StoreError::Refused("renaming a picture needs the cimx helper (setting layout.renamer)".to_owned()));
+        };
+        let url = format!("{}/rename", address.trim_end_matches('/'));
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build().map_err(|error| StoreError::Refused(error.to_string()))?;
+        let answer = http
+            .post(&url)
+            .json(&serde_json::json!({"id": asset_id, "name": name}))
+            .send()
+            .await
+            .map_err(|error| StoreError::Refused(format!("the helper cannot be reached: {error}")))?;
+        let status = answer.status();
+        let body: serde_json::Value = answer.json().await.unwrap_or_default();
+        if status.as_u16() == 202 {
+            log::info!("renaming {asset_id} to {name}");
+            return Ok(());
+        }
+        let reason = body["refused"].as_str().unwrap_or("no reason given").to_owned();
+        log::warn!("renaming {asset_id} to {name} refused: {reason}");
+        Err(StoreError::Refused(reason))
+    }
+
     async fn move_file(&self, from: &[String], asset_id: &str, to: &[String]) -> Result<(), StoreError> {
         let declaration = self.declaration();
         let (source, target) = (place_of(&declaration, from).ok_or(StoreError::NotHere)?, place_of(&declaration, to).ok_or(StoreError::NotHere)?);
@@ -675,6 +708,10 @@ impl TreeExtension for Drive {
 
     fn move_file<'a>(&'a self, from: &'a [String], asset_id: &'a str, to: &'a [String]) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(self.inner.move_file(from, asset_id, to))
+    }
+
+    fn rename_file<'a>(&'a self, _path: &'a [String], asset_id: &'a str, name: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(self.inner.rename_file(asset_id, name))
     }
 
     fn move_folder<'a>(&'a self, from: &'a [String], parent: &'a [String], name: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {
