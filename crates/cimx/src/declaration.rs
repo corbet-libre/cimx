@@ -60,12 +60,108 @@ pub struct Describe {
     pub categories: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, Profile>,
+    /// Free rules that settle a picture's category from its metadata, first match wins (after the owner's own top
+    /// folder tag, before any classifier).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classify: Vec<ClassifyRule>,
+    /// Where descriptions come from, tried in this order: `local` (an OpenAI-compatible address of our own) and
+    /// `workers` (the hosted model, under the daily meter).
+    #[serde(default = "default_endpoints")]
+    pub endpoints: Vec<Endpoint>,
+    /// The address of the local endpoint (`http://host:port/v1/chat/completions`) and its model's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<Local>,
+    /// How names are written.
+    #[serde(default)]
+    pub names: NameRules,
 }
 
 impl Default for Describe {
     fn default() -> Describe {
-        Describe { language: default_language(), neurons_per_day: default_ceiling(), categories: Vec::new(), profiles: BTreeMap::new() }
+        Describe {
+            language: default_language(),
+            neurons_per_day: default_ceiling(),
+            categories: Vec::new(),
+            profiles: BTreeMap::new(),
+            classify: Vec::new(),
+            endpoints: default_endpoints(),
+            local: None,
+            names: NameRules::default(),
+        }
     }
+}
+
+/// The parts of a name that come from the Gallery rather than from the answer.
+pub const FACT_PARTS: [&str; 2] = ["city", "people_named"];
+
+/// A free rule for a picture's category: every condition given must hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassifyRule {
+    pub category: String,
+    /// Its metadata names a camera (`true`) or none (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<bool>,
+    /// Its original file name starts with this, case ignored (`ccti_`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Its original file name contains this, case ignored (`screenshot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// A source of descriptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Endpoint {
+    Local,
+    Workers,
+}
+
+fn default_endpoints() -> Vec<Endpoint> {
+    vec![Endpoint::Local, Endpoint::Workers]
+}
+
+/// The local, OpenAI-compatible endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Local {
+    pub url: String,
+    pub model: String,
+}
+
+/// How a name is written from its parts: words joined by `_`, lowercase, at most `max_words`; a hyphen inside a part
+/// becomes `_` unless the word is in `hyphenated`; words in `drop` are left out; a city is cut before a connector word
+/// (`frankfurt am main` -> `frankfurt`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NameRules {
+    #[serde(default = "default_max_words")]
+    pub max_words: usize,
+    #[serde(default = "default_drop")]
+    pub drop: Vec<String>,
+    #[serde(default)]
+    pub hyphenated: Vec<String>,
+    #[serde(default = "default_connectors")]
+    pub connectors: Vec<String>,
+}
+
+impl Default for NameRules {
+    fn default() -> NameRules {
+        NameRules { max_words: default_max_words(), drop: default_drop(), hyphenated: Vec::new(), connectors: default_connectors() }
+    }
+}
+
+fn default_max_words() -> usize {
+    4
+}
+
+fn default_drop() -> Vec<String> {
+    ["unknown", "indoor", "object", "scene", "various", "photo", "image", "app"].map(str::to_owned).to_vec()
+}
+
+fn default_connectors() -> Vec<String> {
+    ["am", "an", "bei", "im", "ob", "upon", "on", "sur"].map(str::to_owned).to_vec()
 }
 
 fn default_language() -> String {
@@ -114,9 +210,11 @@ pub struct Profile {
     /// The description written from the fields: `{field}`, a list field joined with ", ".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// A name put together from the fields, kept in the record (renaming is a later step).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    /// How a name is put together from the picture's stored parts: in order, each slot the first of its parts that
+    /// is known (`[["people_named"], ["city", "setting"], ["event", "subject"]]`). The parts are the answer's fields
+    /// and the Gallery's facts (`city`, `people_named`); the name is composed by code and can be recomposed later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub name: Vec<Vec<String>>,
     /// With at least this many characters of text the Gallery read in the picture, the picture itself is not sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_only_from: Option<usize>,
@@ -127,7 +225,7 @@ pub struct Profile {
 
 impl Default for Profile {
     fn default() -> Profile {
-        Profile { model: true, prompt: None, fields: None, description: None, name: None, text_only_from: None, max_tokens: default_tokens() }
+        Profile { model: true, prompt: None, fields: None, description: None, name: Vec::new(), text_only_from: None, max_tokens: default_tokens() }
     }
 }
 
@@ -358,12 +456,15 @@ impl Declaration {
             if fields.values().any(|kind| *kind == FieldKind::Category) && self.describe.categories.is_empty() {
                 return Err(bad("a field of kind category needs the declared categories".to_owned()));
             }
-            for template in [&profile.description, &profile.name].into_iter().flatten() {
-                for part in template.split('{').skip(1) {
-                    let field = part.split('}').next().unwrap_or_default();
-                    if profile.fields.is_some() && !fields.contains_key(field) {
-                        return Err(bad(format!("`{{{field}}}` is not one of its fields")));
-                    }
+            for part in profile.description.iter().flat_map(|template| template.split('{').skip(1)) {
+                let field = part.split('}').next().unwrap_or_default();
+                if profile.fields.is_some() && !fields.contains_key(field) {
+                    return Err(bad(format!("`{{{field}}}` is not one of its fields")));
+                }
+            }
+            for part in profile.name.iter().flatten() {
+                if profile.fields.is_some() && !fields.contains_key(part) && !FACT_PARTS.contains(&part.as_str()) {
+                    return Err(bad(format!("the name part `{part}` is neither one of its fields nor a fact")));
                 }
             }
         }
@@ -506,12 +607,12 @@ mod tests {
         assert_eq!(plain.describe.profile("screenshots"), Profile::default(), "the built-in default");
         let text = format!(
             "{EXAMPLE}\n[describe]\ncategories = [\"document\", \"photo\"]\n[describe.profiles.screenshots]\nmodel = false\n\
-             [describe.profiles.default]\nfields = {{ caption = \"text\", kind = \"category\" }}\ndescription = \"{{caption}}\"\nname = \"{{kind}}\"\n"
+             [describe.profiles.default]\nfields = {{ caption = \"text\", kind = \"category\" }}\ndescription = \"{{caption}}\"\nname = [[\"city\"], [\"kind\"]]\n"
         );
         let declared = Declaration::parse(&text).unwrap();
         assert!(!declared.describe.profile("screenshots").model);
         assert_eq!(declared.describe.profile("photos").fields.unwrap()["kind"], FieldKind::Category);
-        let wrong = text.replace("name = \"{kind}\"", "name = \"{place}\"");
+        let wrong = text.replace("[\"kind\"]]", "[\"place\"]]");
         assert!(matches!(Declaration::parse(&wrong), Err(DeclarationError::BadDescribe(_))));
     }
 

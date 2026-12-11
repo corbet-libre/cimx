@@ -59,15 +59,24 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
-    /// Describe pictures (newest first, one per stack) within the declared daily ceiling. A dry run lists what would be
-    /// described and its estimate; --apply calls the provider (account in CIMX_CF_ACCOUNT, token in the file
-    /// CIMX_CF_TOKEN_FILE) and writes descriptions and records.
+    /// Describe pictures (newest first, one per stack). A dry run lists what would be described, its category and
+    /// where it came from, the endpoint and the estimate; --apply calls the declared endpoints in order (the local one
+    /// from the declaration; the hosted one with CIMX_CF_ACCOUNT and the token file CIMX_CF_TOKEN_FILE, under the
+    /// daily meter) and writes descriptions and records.
     Describe {
         /// The state folder: the meter's ledgers and what was described.
         #[arg(long)]
         state: PathBuf,
         #[arg(long, default_value_t = 25)]
         limit: usize,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Compose every described picture's name again from its stored parts (no model call): lists old and new; with
+    /// --apply writes the new names into the records.
+    Names {
+        #[arg(long)]
+        state: PathBuf,
         #[arg(long)]
         apply: bool,
     },
@@ -146,18 +155,32 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Check { .. } | Command::Status { .. } => unreachable!("answered above"),
         Command::Describe { state, limit, apply } => {
-            let provider = if apply {
-                let account = std::env::var("CIMX_CF_ACCOUNT").context("CIMX_CF_ACCOUNT is not set")?;
-                let file = std::env::var("CIMX_CF_TOKEN_FILE").context("CIMX_CF_TOKEN_FILE is not set")?;
-                let token = std::fs::read_to_string(&file).with_context(|| format!("cannot read {file}"))?.trim().to_owned();
-                Some(cimx::describe::Provider { account, token })
-            } else {
-                None
+            let workers = match (std::env::var("CIMX_CF_ACCOUNT"), std::env::var("CIMX_CF_TOKEN_FILE")) {
+                (Ok(account), Ok(file)) => {
+                    let token = std::fs::read_to_string(&file).with_context(|| format!("cannot read {file}"))?.trim().to_owned();
+                    Some(cimx::describe::Provider { account, token })
+                }
+                _ => None,
             };
-            let done = runtime.block_on(cimx::describe::run(&client, &declaration, &state, limit, provider.as_ref()))?;
+            let endpoints = cimx::describe::Endpoints { order: declaration.describe.endpoints.clone(), local: declaration.describe.local.clone(), workers };
+            if apply && endpoints.first().is_none() {
+                bail!("no declared endpoint is configured");
+            }
+            let done = runtime.block_on(cimx::describe::run(&client, &declaration, &state, limit, &endpoints, apply))?;
             println!("{}", serde_json::to_string_pretty(&done)?);
             if !apply {
                 eprintln!("dry run: no call to the provider, nothing written");
+            }
+        }
+        Command::Names { state, apply } => {
+            let changed = runtime.block_on(cimx::describe::recompose(&client, &declaration, &state, apply))?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&changed)?);
+            } else {
+                for name in &changed {
+                    println!("{}\t{} -> {}", name.id, name.old.as_deref().unwrap_or("-"), name.new.as_deref().unwrap_or("-"));
+                }
+                eprintln!("{} name(s) {}", changed.len(), if apply { "written" } else { "would change (dry run; --apply to write)" });
             }
         }
         Command::Stack { apply } => {

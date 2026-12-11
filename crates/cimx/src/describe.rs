@@ -17,7 +17,7 @@ use chrono::{Datelike, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::declaration::{Declaration, FieldKind, Profile};
+use crate::declaration::{Declaration, Endpoint, FieldKind, NameRules, Profile};
 use crate::meter::Meter;
 
 pub const PROMPT: &str = "p1";
@@ -59,7 +59,7 @@ pub struct Resolved {
     pub prompt: String,
     pub fields: BTreeMap<String, FieldKind>,
     pub description: String,
-    pub name: Option<String>,
+    pub name: Vec<Vec<String>>,
     pub text_only_from: Option<usize>,
     pub max_tokens: u32,
 }
@@ -76,9 +76,74 @@ pub fn resolve(profile: &Profile, language: &str) -> Resolved {
     }
 }
 
-/// The category a picture comes with, today: its first top folder tag (in the declaration's order), else `unknown`.
-pub fn category_of(declaration: &Declaration, tags: &BTreeSet<String>) -> String {
-    declaration.folders.iter().map(|folder| folder.tag()).find(|tag| tags.contains(*tag)).unwrap_or("unknown").to_owned()
+/// The category a picture comes with, from the free steps: the owner's own top folder tag (the first in the
+/// declaration's order), else the first declared metadata rule that matches. `None`: only a classifier can settle it
+/// (a seam; until one is wired in, such a picture is described with the `unknown` category's profile).
+pub fn category_of(declaration: &Declaration, tags: &BTreeSet<String>, file_name: &str, camera: Option<&str>) -> Option<String> {
+    if let Some(tag) = declaration.folders.iter().map(|folder| folder.tag()).find(|tag| tags.contains(*tag)) {
+        return Some(tag.to_owned());
+    }
+    let name = file_name.to_lowercase();
+    declaration
+        .describe
+        .classify
+        .iter()
+        .find(|rule| {
+            rule.camera.is_none_or(|wanted| wanted == camera.is_some())
+                && rule.prefix.as_deref().is_none_or(|prefix| name.starts_with(&prefix.to_lowercase()))
+                && rule.name.as_deref().is_none_or(|part| name.contains(&part.to_lowercase()))
+        })
+        .map(|rule| rule.category.clone())
+}
+
+/// A city as a name part: cut before a connector word (`frankfurt am main` -> `frankfurt`, `bad vilbel` stays).
+pub fn city_part(city: &str, rules: &NameRules) -> String {
+    let lower = city.to_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().take_while(|word| !rules.connectors.iter().any(|connector| connector == word)).collect();
+    words.join(" ")
+}
+
+/// The parts a name can be composed from: the answer's fields (a list as its words) and the Gallery's facts.
+pub fn parts_of(answer: &Answer, facts: &Facts, people_named: &[String], rules: &NameRules) -> BTreeMap<String, String> {
+    let mut parts: BTreeMap<String, String> = answer
+        .iter()
+        .filter_map(|(name, value)| {
+            let text = match value {
+                Value::String(text) => text.trim().to_lowercase(),
+                Value::Array(items) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ").to_lowercase(),
+                _ => return None,
+            };
+            (!text.is_empty()).then(|| (name.clone(), text))
+        })
+        .collect();
+    if let Some(city) = facts.place.first().map(|city| city_part(city, rules)).filter(|city| !city.is_empty()) {
+        parts.insert("city".to_owned(), city);
+    }
+    if !people_named.is_empty() {
+        parts.insert("people_named".to_owned(), people_named.join(" ").to_lowercase());
+    }
+    parts
+}
+
+/// A name composed from stored parts: each slot takes the first of its parts that is known; words are lowercase and
+/// joined by `_`, a hyphen inside a word becomes `_` unless the word is declared hyphenated, dropped words and
+/// repeated words are left out, at most `max_words` words. `None` when nothing is known.
+pub fn compose(parts: &BTreeMap<String, String>, slots: &[Vec<String>], rules: &NameRules) -> Option<String> {
+    let mut words: Vec<String> = Vec::new();
+    for slot in slots {
+        let Some(text) = slot.iter().find_map(|part| parts.get(part).filter(|text| !text.is_empty())) else { continue };
+        for word in text.split_whitespace() {
+            let word = word.to_lowercase();
+            let word = if rules.hyphenated.contains(&word) { word } else { word.replace('-', "_") };
+            let word: String = word.chars().filter(|character| character.is_alphanumeric() || *character == '_' || *character == '-').collect();
+            if word.is_empty() || rules.drop.contains(&word) || words.contains(&word) {
+                continue;
+            }
+            words.push(word);
+        }
+    }
+    words.truncate(rules.max_words);
+    (!words.is_empty()).then(|| words.join("_"))
 }
 
 /// What the Gallery knows of a picture, handed to the model so it need not guess.
@@ -247,7 +312,9 @@ pub struct Record {
     pub text_only: bool,
     pub facts: String,
     pub answer: Option<Answer>,
-    /// The name the profile's template makes of the answer (renaming is a later step).
+    /// The parts a name is composed from: kept, so every name can be composed again without a model call.
+    pub parts: BTreeMap<String, String>,
+    /// The name composed from the parts by the category's profile (renaming is a later step).
     pub name: Option<String>,
     pub wrote: Option<String>,
     pub from: Option<String>,
@@ -257,16 +324,43 @@ pub struct Record {
     pub at: String,
 }
 
-/// The provider: its account and token.
+/// The hosted provider: its account and token.
 pub struct Provider {
     pub account: String,
     pub token: String,
 }
 
-impl Provider {
-    async fn call(&self, body: &Value) -> anyhow::Result<Value> {
-        let url = format!("https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{MODEL}", self.account);
-        Ok(reqwest::Client::new().post(url).bearer_auth(&self.token).json(body).send().await?.error_for_status()?.json().await?)
+/// The endpoints a real run may use, in the declared order: the local one costs nothing and is not metered; the
+/// hosted one is the capped overflow, under the meter.
+pub struct Endpoints {
+    pub order: Vec<Endpoint>,
+    pub local: Option<crate::declaration::Local>,
+    pub workers: Option<Provider>,
+}
+
+impl Endpoints {
+    /// The first declared endpoint that is configured.
+    pub fn first(&self) -> Option<Endpoint> {
+        self.order.iter().copied().find(|endpoint| match endpoint {
+            Endpoint::Local => self.local.is_some(),
+            Endpoint::Workers => self.workers.is_some(),
+        })
+    }
+
+    async fn call(&self, endpoint: Endpoint, body: &Value) -> anyhow::Result<Value> {
+        let http = reqwest::Client::new();
+        let request = match (endpoint, &self.local, &self.workers) {
+            (Endpoint::Local, Some(local), _) => {
+                let mut body = body.clone();
+                body["model"] = json!(local.model);
+                http.post(&local.url).json(&body)
+            }
+            (Endpoint::Workers, _, Some(workers)) => {
+                http.post(format!("https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{MODEL}", workers.account)).bearer_auth(&workers.token).json(body)
+            }
+            _ => anyhow::bail!("the endpoint {endpoint:?} is not configured"),
+        };
+        Ok(request.send().await?.error_for_status()?.json().await?)
     }
 }
 
@@ -275,6 +369,10 @@ impl Provider {
 pub struct Item {
     pub id: String,
     pub category: String,
+    /// The category came from a free step (`tag`, `rule`), or needs the classifier.
+    pub category_from: String,
+    /// The endpoint a real run would use first.
+    pub endpoint: Option<Endpoint>,
     pub text_only: bool,
     pub estimate: f64,
     pub members: usize,
@@ -301,7 +399,7 @@ pub fn described(state: &Path) -> BTreeSet<String> {
 
 /// Describe up to `limit` pictures, newest taken first, within the meter. Without `provider` it is a dry run: it
 /// reads the Gallery and plans, and makes no call to the provider and writes nothing.
-pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: &Path, limit: usize, provider: Option<&Provider>) -> anyhow::Result<Run> {
+pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: &Path, limit: usize, endpoints: &Endpoints, apply: bool) -> anyhow::Result<Run> {
     let settings = &declaration.describe;
     let meter = Meter::new(state, f64::from(settings.neurons_per_day));
     let library = crate::gallery::read_library(client, false).await?;
@@ -331,11 +429,20 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
     let mut planned = run.used_today;
     for asset in stills.into_iter().take(limit) {
         let tags = library.pictures.get(&asset.id).map(|picture| picture.tags.clone()).unwrap_or_default();
-        let category = category_of(declaration, &tags);
+        let camera = crate::gallery::camera_of(&asset);
+        let found = category_of(declaration, &tags, &asset.original_file_name, camera.as_deref());
+        let category_from = match &found {
+            Some(category) if tags.contains(category) => "tag",
+            Some(_) => "rule",
+            None => "classifier",
+        };
+        let category = found.unwrap_or_else(|| "unknown".to_owned());
         let profile = resolve(&settings.profile(&category), &settings.language);
         let mut item = Item {
             id: asset.id.clone(),
             category: category.clone(),
+            category_from: category_from.to_owned(),
+            endpoint: endpoints.first(),
             text_only: false,
             estimate: 0.0,
             members: members.get(&asset.id).map_or(0, Vec::len),
@@ -351,19 +458,21 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
         let facts = Facts {
             taken: asset.local_date_time,
             place: [asset.city.clone(), asset.country.clone()].into_iter().flatten().collect(),
-            camera: crate::gallery::camera_of(&asset),
+            camera,
             text: text.join(" "),
         };
         item.text_only = profile.text_only_from.is_some_and(|least| facts.text.chars().count() >= least);
         item.estimate = estimate(&profile, &facts, !item.text_only);
-        let Some(provider) = provider else {
-            if planned + item.estimate > run.ceiling {
+        if !apply {
+            if item.endpoint == Some(Endpoint::Workers) && planned + item.estimate > run.ceiling {
                 break;
             }
-            planned += item.estimate;
+            if item.endpoint == Some(Endpoint::Workers) {
+                planned += item.estimate;
+            }
             run.items.push(item);
             continue;
-        };
+        }
         let picture = if item.text_only { None } else { Some(client.thumbnail(&asset.id, immich_api::ThumbnailSize::Preview).await?.0.to_vec()) };
         let mut record = Record {
             v: 1,
@@ -374,6 +483,7 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             text_only: item.text_only,
             facts: hash(&facts.lines()),
             answer: None,
+            parts: BTreeMap::new(),
             name: None,
             wrote: None,
             from: None,
@@ -382,23 +492,46 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             neurons: 0.0,
             at: Utc::now().to_rfc3339(),
         };
-        for strict in [true, false] {
-            let Some(reservation) = meter.reserve(&format!("{}-{}", asset.id, record.attempts), item.estimate)? else { break };
-            record.attempts += 1;
-            let body = request(&profile, &settings.categories, &facts, picture.as_deref(), strict);
-            let (answer, units) = match provider.call(&body).await {
-                Ok(response) => check(&response, &profile, &settings.categories),
-                Err(error) => (Err(error.to_string()), item.estimate),
-            };
-            meter.settle(&reservation, units)?;
-            record.neurons += units;
-            if let Ok(answer) = answer {
-                record.category_found =
-                    profile.fields.iter().find(|(_, kind)| **kind == FieldKind::Category).and_then(|(name, _)| answer.get(name)).and_then(Value::as_str).map(str::to_owned);
-                record.name = profile.name.as_deref().map(|template| render(template, &answer));
-                record.answer = Some(answer);
-                record.status = "ok".to_owned();
-                break;
+        // The declared endpoints in order; a local one that does not answer hands over to the next.
+        'endpoints: for endpoint in endpoints.order.iter().copied() {
+            for strict in [true, false] {
+                let reservation = match endpoint {
+                    Endpoint::Workers if endpoints.workers.is_some() => match meter.reserve(&format!("{}-{}", asset.id, record.attempts), item.estimate)? {
+                        Some(reservation) => Some(reservation),
+                        None => break 'endpoints,
+                    },
+                    Endpoint::Local if endpoints.local.is_some() => None,
+                    _ => continue 'endpoints,
+                };
+                record.attempts += 1;
+                let body = request(&profile, &settings.categories, &facts, picture.as_deref(), strict);
+                let called = endpoints.call(endpoint, &body).await;
+                let reached = called.is_ok();
+                let (answer, units) = match called {
+                    Ok(response) => check(&response, &profile, &settings.categories),
+                    Err(error) => (Err(error.to_string()), if reservation.is_some() { item.estimate } else { 0.0 }),
+                };
+                if let Some(reservation) = &reservation {
+                    meter.settle(reservation, units)?;
+                    record.neurons += units;
+                }
+                if let Ok(answer) = answer {
+                    record.category_found = profile
+                        .fields
+                        .iter()
+                        .find(|(_, kind)| **kind == FieldKind::Category)
+                        .and_then(|(name, _)| answer.get(name))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    record.parts = parts_of(&answer, &facts, &[], &settings.names);
+                    record.name = compose(&record.parts, &profile.name, &settings.names);
+                    record.answer = Some(answer);
+                    record.status = "ok".to_owned();
+                    break 'endpoints;
+                }
+                if !reached {
+                    continue 'endpoints;
+                }
             }
         }
         if record.attempts == 0 {
@@ -436,6 +569,35 @@ async fn imbibe(client: &immich_api::Client, asset: &immich_api::Asset, profile:
         }
     }
     Ok(())
+}
+
+/// One name the recomposition would change.
+#[derive(Debug, Clone, Serialize)]
+pub struct Renamed {
+    pub id: String,
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+/// Compose every described picture's name again from its stored parts, by the declared profiles and name rules of
+/// now: no model call. With `apply`, the new name is written into the record.
+pub async fn recompose(client: &immich_api::Client, declaration: &Declaration, state: &Path, apply: bool) -> anyhow::Result<Vec<Renamed>> {
+    let settings = &declaration.describe;
+    let mut changed = Vec::new();
+    for id in described(state) {
+        let Ok(entry) = client.asset_metadata_entry(&id, METADATA_KEY).await else { continue };
+        let Ok(mut record) = serde_json::from_value::<Record>(entry.value) else { continue };
+        let profile = resolve(&settings.profile(&record.category), &settings.language);
+        let new = compose(&record.parts, &profile.name, &settings.names);
+        if new != record.name {
+            changed.push(Renamed { id: id.clone(), old: record.name.clone(), new: new.clone() });
+            if apply {
+                record.name = new;
+                client.set_asset_metadata(&id, &[(METADATA_KEY.to_owned(), serde_json::to_value(&record)?)]).await?;
+            }
+        }
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -504,13 +666,16 @@ mod tests {
         let declaration = Declaration::parse(
             "[[folders]]\nname = \"photos\"\n[[folders]]\nname = \"screenshots\"\n[describe]\ncategories = [\"document\", \"chat\"]\n\
              [describe.profiles.screenshots]\nprompt = \"Say what this screen is, in {language}.\"\n\
-             fields = { app = \"word\", kind = \"category\", summary = \"text\" }\ndescription = \"{summary}\"\nname = \"{app} {kind}\"\n\
-             [describe.profiles.unknown]\nmodel = false\n",
+             fields = { app = \"word\", kind = \"category\", summary = \"text\" }\ndescription = \"{summary}\"\nname = [[\"app\"], [\"kind\"]]\n\
+             [describe.profiles.unknown]\nmodel = false\n\
+             [[describe.classify]]\ncategory = \"photos\"\ncamera = true\n[[describe.classify]]\ncategory = \"renders\"\nprefix = \"ccti_\"\n",
         )
         .unwrap();
         let tags = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<BTreeSet<String>>();
-        assert_eq!(category_of(&declaration, &tags(&["screenshots", "photos"])), "photos", "the first top folder in the declaration's order");
-        assert_eq!(category_of(&declaration, &tags(&[])), "unknown");
+        assert_eq!(category_of(&declaration, &tags(&["screenshots", "photos"]), "x.png", None).as_deref(), Some("photos"), "the owner's tag first");
+        assert_eq!(category_of(&declaration, &tags(&[]), "IMG_1.HEIC", Some("Apple iPhone")).as_deref(), Some("photos"), "a free rule");
+        assert_eq!(category_of(&declaration, &tags(&[]), "CCTI_cat.png", None).as_deref(), Some("renders"));
+        assert_eq!(category_of(&declaration, &tags(&[]), "IMG_2.png", None), None, "left to the classifier");
         assert!(!resolve(&declaration.describe.profile("unknown"), "English").model, "a category kept from the paid model");
         let screens = resolve(&declaration.describe.profile("screenshots"), "English");
         assert_eq!(screens.prompt, "Say what this screen is, in English.");
@@ -519,9 +684,46 @@ mod tests {
         let answer = r#"{"app":"signal","kind":"chat","summary":"A chat about dinner plans."}"#;
         let (checked, _) = check(&response(answer, 40, Some(5.0)), &screens, &declaration.describe.categories);
         let checked = checked.unwrap();
-        assert_eq!(render(screens.name.as_deref().unwrap(), &checked), "signal chat");
+        let parts = parts_of(&checked, &facts(""), &[], &declaration.describe.names);
+        assert_eq!(compose(&parts, &screens.name, &declaration.describe.names).as_deref(), Some("signal_chat"));
         assert_eq!(render(&screens.description, &checked), "A chat about dinner plans.");
         assert!(check(&response(&answer.replace("\"chat\",", "\"letter\","), 40, None), &screens, &declaration.describe.categories).0.is_err(), "outside the closed list");
+    }
+
+    #[test]
+    fn names_are_composed_from_stored_parts_by_declared_rules() {
+        let rules = NameRules { hyphenated: vec!["t-shirt".into()], ..NameRules::default() };
+        let parts: BTreeMap<String, String> = [
+            ("city", city_part("Bad Vilbel", &rules)),
+            ("event", "dinner".to_owned()),
+            ("subject", "milky-way t-shirt".to_owned()),
+            ("setting", "indoor".to_owned()),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+        let photos = vec![vec!["people_named".to_owned()], vec!["city".to_owned(), "setting".to_owned()], vec!["event".to_owned(), "subject".to_owned()]];
+        assert_eq!(compose(&parts, &photos, &rules).as_deref(), Some("bad_vilbel_dinner"), "place before subject; nobody named, so nobody");
+        let mut named = parts.clone();
+        named.insert("people_named".into(), "anna".into());
+        assert_eq!(compose(&named, &photos, &rules).as_deref(), Some("anna_bad_vilbel_dinner"), "a named person leads, by recomposition");
+        let subject = vec![vec!["subject".to_owned()], vec!["setting".to_owned()]];
+        assert_eq!(compose(&parts, &subject, &rules).as_deref(), Some("milky_way_t-shirt"), "hyphen to _ unless declared; indoor dropped");
+        assert_eq!(city_part("Frankfurt am Main", &rules), "frankfurt");
+        let chat: BTreeMap<String, String> = [("source".to_owned(), "WhatsApp".to_owned()), ("partner".to_owned(), "Anna".to_owned())].into_iter().collect();
+        assert_eq!(compose(&chat, &[vec!["source".into()], vec!["partner".into()]], &rules).as_deref(), Some("whatsapp_anna"));
+        assert_eq!(compose(&BTreeMap::new(), &photos, &rules), None);
+    }
+
+    #[test]
+    fn local_comes_first_and_workers_is_the_overflow() {
+        let local = Some(crate::declaration::Local { url: "http://127.0.0.1:9/v1/chat/completions".into(), model: "gemma".into() });
+        let workers = Some(Provider { account: "a".into(), token: "t".into() });
+        let both = Endpoints { order: vec![Endpoint::Local, Endpoint::Workers], local: local.clone(), workers };
+        assert_eq!(both.first(), Some(Endpoint::Local));
+        let hosted_only = Endpoints { order: vec![Endpoint::Local, Endpoint::Workers], local: None, workers: Some(Provider { account: "a".into(), token: "t".into() }) };
+        assert_eq!(hosted_only.first(), Some(Endpoint::Workers));
+        assert_eq!(Endpoints { order: vec![Endpoint::Workers], local, workers: None }.first(), None);
     }
 
     #[test]

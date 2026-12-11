@@ -145,8 +145,8 @@ members'), but only over an empty description, a camera or app placeholder, or t
 person's text is never replaced. The whole record goes into the picture's key-value metadata under `cimx.describe`.
 
 Two seams are declared data, so the order of classifying and describing can change without code: a picture's
-category is an input (today its first top folder tag, else `unknown`; later wherever a classifier puts it) and can
-be an output (a field of kind `category`, answered from the closed list `categories`). The category's profile says
+category is an input (the owner's own top folder tag; else the first declared free rule on its metadata; else a
+classifier's answer, a seam not wired yet, and until then the `unknown` profile) and can be an output (a field of kind `category`, answered from the closed list `categories`). The category's profile says
 whether its pictures reach the paid model at all, and gives the prompt, the answer's fields and the templates of the
 description and of a name. A category without a profile uses `default`; an undeclared `default` is the built-in one
 (prompt p1, fields caption, setting, subject, keywords, medium and people).
@@ -161,13 +161,32 @@ categories = ["document", "chat", "other"]   # what a field of kind "category" m
 prompt = "Say in {language} what this screen shows, as JSON."
 fields = { app = "word", kind = "category", summary = "text" }   # text, word, words, phrases, count, category
 description = "{summary}"
-name = "{app} {kind}"                        # kept in the record; renaming is a later step
+name = [["source"], ["partner", "content"]]  # slots of parts: each the first part that is known
 text_only_from = 40                          # with this much read text, the picture itself is not sent
 max_tokens = 150
 
 [describe.profiles.unknown]
 model = false                                # never sent to the paid model
+
+[[describe.classify]]                        # free rules, after the owner's tag, before a classifier
+category = "photos"
+camera = true
+
+endpoints = ["local", "workers"]             # where descriptions come from, in this order (under [describe])
+local = { url = "http://host:port/v1/chat/completions", model = "gemma4" }
+
+[describe.names]
+max_words = 4
+drop = ["unknown", "indoor", "object", "scene", "various", "photo", "image", "app"]
+hyphenated = []                              # words whose hyphen stays; any other hyphen becomes "_"
+connectors = ["am", "an", "bei", "im"]       # a city is cut before one: "frankfurt am main" -> frankfurt
 ```
+
+A name is composed by code from the picture's stored parts (the answer's fields, plus the Gallery's `city` and
+`people_named`): each slot of the profile's `name` takes the first of its parts that is known, the words are lowercase
+and joined by `_` (never a space), at most `max_words`. The parts are kept in the record, so `cimx names` can compose
+every name again under changed rules without a model call (a dry run lists old and new; `--apply` writes the records).
+The local endpoint costs nothing and is not metered; the hosted one (`workers`) is the capped overflow.
 
 ### Commands
 
@@ -178,6 +197,7 @@ cimx apply -d layout.toml --apply       # create them; running it again creates 
 cimx keep -d layout.toml                # one pass of the keeper (adds tags only)
 cimx stack -d layout.toml [--apply]     # the stacks the rules would make (dry run), or make them
 cimx describe -d layout.toml --state DIR [--limit N] [--apply]   # what would be described (dry run), or describe
+cimx names -d layout.toml --state DIR [--apply]                   # names composed again from stored parts
 cimx hunt -d layout.toml                # pictures and albums the tree cannot place, and albums other users own
 cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands for
 cimx where -d layout.toml <asset id>    # every path a picture shows at
