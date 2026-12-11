@@ -99,6 +99,9 @@ struct Inner {
     /// One album made at a time, so two files arriving together make one album.
     making: tokio::sync::Mutex<()>,
     tag_ids: Mutex<HashMap<String, String>>,
+    /// Pictures a file being written replaces, by folder path and shown name, as the mount saw them when the writer
+    /// opened the file (its shown name may carry a clash marker the original name lacks).
+    replacing: Mutex<HashMap<(Vec<String>, String), String>>,
     outbox: PathBuf,
     online: AtomicBool,
     draining: tokio::sync::Mutex<()>,
@@ -126,6 +129,7 @@ impl Drive {
                 made: Mutex::new(HashMap::new()),
                 making: tokio::sync::Mutex::new(()),
                 tag_ids: Mutex::new(HashMap::new()),
+                replacing: Mutex::new(HashMap::new()),
                 outbox,
                 online: AtomicBool::new(true),
                 draining: tokio::sync::Mutex::new(()),
@@ -272,6 +276,18 @@ impl Inner {
     async fn store(&self, path: &[String], file: &Path, name: &str, modified: DateTime<Utc>, queue: bool) -> Result<Stored, StoreError> {
         let declaration = self.declaration();
         let place = place_of(&declaration, path).ok_or(StoreError::NotHere)?;
+        // A file saved over a picture shown under this name in this folder is a new version of it. The mount names the
+        // picture it saw under that name; else the layout held now (never read again for this) is asked.
+        let hinted = self.replacing.lock().expect("replacing lock").remove(&(path.to_vec(), name.to_owned()));
+        let earlier = hinted.or_else(|| self.named(path, name));
+        // A new version keeps the old picture's own file name (the shown one may carry a clash marker).
+        let mut upload_name = name.to_owned();
+        if let Some(old) = &earlier {
+            if let Ok(asset) = self.client.asset(old).await {
+                upload_name = asset.original_file_name;
+            }
+        }
+        let name = upload_name.as_str();
         let uploaded = match self.uploader.upload(file, name, modified).await {
             Ok(uploaded) => uploaded,
             Err(UploadError::Source(SourceError::Offline(reason))) => {
@@ -287,11 +303,27 @@ impl Inner {
             Err(UploadError::Rejected(reason)) => return Err(StoreError::Rejected(reason)),
             Err(UploadError::LocalFile(reason)) => return Err(StoreError::LocalFile(reason)),
         };
-        if !takes(place.folder.duplicates, &uploaded) {
+        if earlier.as_deref() == Some(uploaded.asset_id()) {
+            return Ok(Stored::Placed); // the same bytes saved again: nothing changed
+        }
+        // Only a new picture is a new version; bytes the library holds already are a duplicate as anywhere else.
+        let earlier = earlier.filter(|_| matches!(uploaded, Uploaded::Created(_)));
+        if earlier.is_none() && !takes(place.folder.duplicates, &uploaded) {
             return Err(StoreError::Duplicate);
         }
         self.place(path, &place, uploaded.asset_id()).await.map_err(|error| StoreError::Source(source_error(error)))?;
+        if let Some(old) = earlier {
+            crate::rename::carry_to_new_version(&self.client, &old, uploaded.asset_id()).await.map_err(|error| StoreError::Refused(format!("the new version is in; carrying the old one's items failed: {error}")))?;
+            *self.built.lock().expect("layout lock") = None;
+        }
         Ok(Stored::Placed)
+    }
+
+    /// The picture listed in the folder under this file name in the layout held now, if one is.
+    fn named(&self, path: &[String], name: &str) -> Option<String> {
+        let built = self.built.lock().expect("layout lock").as_ref().map(|(_, built)| built.clone())?;
+        let listing = built.layout.listings.get(path)?;
+        listing.assets.iter().find(|id| built.library.pictures.get(*id).is_some_and(|picture| picture.asset.original_file_name == name)).cloned()
     }
 
     /// Give the picture the place's tags and album, and show it in the layout at once.
@@ -684,6 +716,14 @@ impl TreeExtension for Drive {
 
     fn takes_files(&self, path: &[String]) -> bool {
         place_of(&self.inner.declaration(), path).is_some()
+    }
+
+    fn replaces(&self, path: &[String]) -> bool {
+        self.takes_files(path)
+    }
+
+    fn replacing(&self, path: &[String], name: &str, asset_id: &str) {
+        self.inner.replacing.lock().expect("replacing lock").insert((path.to_vec(), name.to_owned()), asset_id.to_owned());
     }
 
     fn swallows(&self, name: &str) -> bool {

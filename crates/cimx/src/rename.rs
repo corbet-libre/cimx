@@ -378,7 +378,7 @@ pub async fn rename(client: &Client, state: &Path, id: &str, new_name: &str, opt
             }
             Step::Uploaded => {
                 let new_id = journal.new_id.clone().ok_or_else(|| anyhow::anyhow!("uploaded without a new id"))?;
-                replay(client, &journal.snapshot, id, &new_id).await?;
+                replay(client, &journal.snapshot, id, &new_id, true).await?;
                 let differences = compare(&journal.snapshot, &record(client, &new_id).await?, id, &new_id);
                 if !differences.is_empty() {
                     anyhow::bail!("the new picture differs after the replay ({}); the held original stays", differences.join(", "));
@@ -400,8 +400,20 @@ pub async fn rename(client: &Client, state: &Path, id: &str, new_name: &str, opt
     }
 }
 
-/// Replay every recorded item onto the new picture.
-async fn replay(client: &Client, snapshot: &Snapshot, old_id: &str, new_id: &str) -> anyhow::Result<()> {
+/// A new version of a picture, saved over it in the drive: the person's own items of the old picture (tags, albums
+/// and covers, share links, memories, description, rating, favourite, visibility, key-value metadata, the stack, and
+/// the date and place where the new file has none) are carried to the new one, and the old one goes to the trash,
+/// where it keeps everything. What belongs to the old pixels (faces, edits, adjustments) is not carried.
+pub async fn carry_to_new_version(client: &Client, old_id: &str, new_id: &str) -> anyhow::Result<()> {
+    let snapshot = record(client, old_id).await?;
+    replay(client, &snapshot, old_id, new_id, false).await?;
+    client.delete_assets(&[old_id.to_owned()], false).await?;
+    Ok(())
+}
+
+/// Replay every recorded item onto the new picture; `same_bytes` false: a new version, whose faces, edits and
+/// adjustments are its own, and whose own date and place win.
+async fn replay(client: &Client, snapshot: &Snapshot, old_id: &str, new_id: &str, same_bytes: bool) -> anyhow::Result<()> {
     // The Gallery reads the new file's own metadata first; values set before that would be overwritten.
     crate::gallery::wait_for_metadata(client, std::time::Duration::from_secs(300)).await;
     let now = client.asset_details(new_id).await?;
@@ -416,11 +428,12 @@ async fn replay(client: &Client, snapshot: &Snapshot, old_id: &str, new_id: &str
     if snapshot.rating != exif.rating.map(i64::from) {
         changes.rating = Some(snapshot.rating.and_then(|rating| i8::try_from(rating).ok()));
     }
-    if snapshot.date_time_original != exif.date_time_original.map(|date| date.to_rfc3339()) {
+    let keep_own = !same_bytes && exif.date_time_original.is_some();
+    if !keep_own && snapshot.date_time_original != exif.date_time_original.map(|date| date.to_rfc3339()) {
         changes.date_time_original = snapshot.date_time_original.as_deref().and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok());
         changes.time_zone = snapshot.time_zone.clone();
     }
-    if (snapshot.latitude, snapshot.longitude) != (exif.latitude, exif.longitude) {
+    if !(!same_bytes && exif.latitude.is_some()) && (snapshot.latitude, snapshot.longitude) != (exif.latitude, exif.longitude) {
         changes.latitude = snapshot.latitude;
         changes.longitude = snapshot.longitude;
     }
@@ -449,10 +462,10 @@ async fn replay(client: &Client, snapshot: &Snapshot, old_id: &str, new_id: &str
     if !snapshot.metadata.is_empty() {
         client.set_asset_metadata(new_id, &snapshot.metadata.iter().map(|(key, value)| (key.clone(), value.clone())).collect::<Vec<_>>()).await?;
     }
-    if snapshot.edits.as_object().is_some_and(|edits| edits["edits"].as_array().is_some_and(|items| !items.is_empty())) {
+    if same_bytes && snapshot.edits.as_object().is_some_and(|edits| edits["edits"].as_array().is_some_and(|items| !items.is_empty())) {
         raw(client, "PUT", &["assets", new_id, "edits"], &[], Some(&json!({"edits": snapshot.edits["edits"]}))).await?;
     }
-    if snapshot.adjust.is_object() && snapshot.adjust.as_object().is_some_and(|adjust| !adjust.is_empty()) {
+    if same_bytes && snapshot.adjust.is_object() && snapshot.adjust.as_object().is_some_and(|adjust| !adjust.is_empty()) {
         let mut adjust = snapshot.adjust.clone();
         if let Some(fields) = adjust.as_object_mut() {
             fields.remove("assetId");
@@ -477,9 +490,10 @@ async fn replay(client: &Client, snapshot: &Snapshot, old_id: &str, new_id: &str
             client.set_stack_primary(&stack.id, &lead).await?;
         }
     }
-    // Faces: a detected face at the same place gets its person back; any other recorded face is drawn again.
-    let found = client.faces(new_id).await.unwrap_or_default();
-    for face in &snapshot.faces {
+    // Faces: a detected face at the same place gets its person back; any other recorded face is drawn again. A new
+    // version's faces are its own.
+    let found = if same_bytes { client.faces(new_id).await.unwrap_or_default() } else { Vec::new() };
+    for face in snapshot.faces.iter().filter(|_| same_bytes) {
         let Some(person) = &face.person else { continue };
         let same_place = found.iter().find(|candidate| overlap(face, candidate) > 0.5);
         match same_place {
@@ -503,12 +517,12 @@ async fn replay(client: &Client, snapshot: &Snapshot, old_id: &str, new_id: &str
             }
         }
     }
-    for person in &snapshot.person_covers {
+    for person in snapshot.person_covers.iter().filter(|_| same_bytes) {
         client.update_person(person, &immich_api::PersonChanges { feature_face_asset_id: Some(new_id.to_owned()), ..immich_api::PersonChanges::default() }).await?;
     }
     // A queue that lists the new picture but did not list the old one (same bytes, same date) held a "keep" for it.
-    for queue in CLEANUP_QUEUES {
-        if !snapshot.cleanup_queues.contains(queue) && cleanup_queue(client, queue).await.unwrap_or_default().contains(new_id) {
+    for queue in CLEANUP_QUEUES.iter().filter(|_| same_bytes) {
+        if !snapshot.cleanup_queues.contains(*queue) && cleanup_queue(client, queue).await.unwrap_or_default().contains(new_id) {
             raw(client, "POST", &["cleanup", "commit"], &[], Some(&json!({"queue": queue, "keepIds": [new_id]}))).await?;
         }
     }

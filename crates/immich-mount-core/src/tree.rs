@@ -882,6 +882,13 @@ pub trait TreeExtension: Send + Sync {
     fn list<'a>(&'a self, path: &'a [String]) -> futures_util::future::BoxFuture<'a, Result<ExtensionListing, SourceError>>;
     /// Forget what was read from the library, because it changed.
     fn forget(&self);
+    /// Whether a file saved under the name of a picture in the folder at `path` is a new version of that picture (the
+    /// extension carries the old one's items over in `store`), rather than a name already taken.
+    fn replaces(&self, _path: &[String]) -> bool {
+        false
+    }
+    /// A file being written under `name` in the folder at `path` replaces the picture `asset_id` shown there.
+    fn replacing(&self, _path: &[String], _name: &str, _asset_id: &str) {}
     /// Whether files may be put into the folder at `path`.
     fn takes_files(&self, _path: &[String]) -> bool {
         false

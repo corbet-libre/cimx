@@ -291,7 +291,7 @@ cameras. Clashes are detected case-insensitively, after Unicode NFC normalisatio
   | Situation | Error |
   |---|---|
   | A file type Immich does not take, at `create` or on a rename | `ENOTSUP` (Operation not supported) |
-  | A name an Asset already has in that folder | `EEXIST` |
+  | A name an Asset already has in that folder (in a folder of a layout extension that takes new versions, such as cimx's, the file is a new version of that Asset instead) | `EEXIST` |
   | The same bytes are in the trash, and the credential may not restore them | `EEXIST` on `close()` |
   | The credential may not upload | `EACCES` on `close()` |
   | Server unreachable or busy past the limit | `EIO` on `close()` |

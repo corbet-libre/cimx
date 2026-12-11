@@ -332,7 +332,8 @@ sections.
 | Rename a tag folder in place | The tag is renamed in Immich, so every top folder that uses it follows. Other drives follow by the tag's id; the declaration must be changed to match: the drive writes the declaration it implies to `declaration.proposed.toml` in its state folder, and `cimx rename <old> <new>` prints it |
 | Rename an album folder | The album is renamed |
 | Copy a file inside the drive | It reads the picture and saves it into the target folder: in an `add` folder it gets that folder's tags, still one picture; in a `refuse` folder it fails with "File exists" |
-| Rename a file | Refused for now ("Operation not permitted") |
+| Rename a file | The picture is renamed for real by the helper (below, "Renaming a picture for real"); without a helper, while it cannot be reached, or where something would be lost, "Operation not permitted" |
+| Save over a picture (write it from the start, or save a new file and rename it onto the picture's name, as editors do) | A new version: the new bytes are uploaded under the old picture's file name and get the folder's tags; the old picture's own items (tags, albums and covers, share links, memories, description, rating, favourite, visibility, key-value metadata, the stack, and the date and place where the new file has none) are carried over; the old picture goes to the trash, never purged. Faces, edits and adjustments belong to the old pixels and stay with it. Saving the same bytes again changes nothing. Writing into the middle of a picture (without truncating it) is refused |
 
 A move that is not one of these is refused, never answered with "cross-device link": a program would then copy and
 delete file by file, and a delete of a picture is a delete. Top folders come from the declaration and cannot be

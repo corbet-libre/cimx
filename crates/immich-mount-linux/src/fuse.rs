@@ -349,6 +349,16 @@ impl InodeTable {
         inode
     }
 
+    /// Point an inode at another node (a picture opened to be overwritten becomes its staged new version).
+    fn rebind(&mut self, inode: u64, node: MountNode, kind: EntryKind) {
+        if let Some(record) = self.by_inode.get_mut(&inode) {
+            self.by_node.remove(&record.node);
+            record.node = node.clone();
+            record.kind = kind;
+            self.by_node.insert(node, inode);
+        }
+    }
+
     fn record(&self, inode: u64) -> Option<InodeRecord> {
         self.by_inode.get(&inode).cloned()
     }
@@ -369,6 +379,14 @@ impl InodeTable {
                 self.by_node.remove(&record.node);
             }
         }
+    }
+}
+
+/// Tell the extension which picture a file written under `name` replaces, when the folder lists one of that name.
+fn note_replaced(replacer: Option<&(Arc<dyn TreeExtension>, Vec<String>)>, entries: &[Entry], name: &str) {
+    let Some((extension, path)) = replacer else { return };
+    if let Some(EntryKind::File { asset_id, .. }) = entries.iter().find(|entry| entry.name == name).map(|entry| &entry.kind) {
+        extension.replacing(path, name, asset_id);
     }
 }
 
@@ -587,6 +605,30 @@ where
             NodeKey::Extension(path) => Some((extension, path.clone())),
             _ => None,
         }
+    }
+
+    /// A picture opened to be overwritten, in a folder whose extension takes new versions: a staged file of the same
+    /// name takes the inode's place, and the extension learns which picture it replaces. None where that does not apply.
+    fn open_new_version(&self, inode: u64, record: Option<&InodeRecord>) -> Option<Result<u64, Errno>> {
+        let InodeRecord { node: MountNode::Tree(NodeKey::Asset { parent, asset_id }), path, .. } = record? else { return None };
+        let uploads = self.uploads.as_ref()?;
+        let (extension, folder_path) = self.extension_at(parent).filter(|(extension, path)| extension.replaces(path))?;
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return Some(Err(Errno::EINVAL)) };
+        if uploads.staging.find(parent, name).is_some() {
+            return Some(Err(Errno::EBUSY));
+        }
+        let (id, handle) = match uploads.staging.create(parent, name, false) {
+            Ok(created) => created,
+            Err(error) => {
+                log::warn!("could not stage a new version of {name}: {error}");
+                return Some(Err(Errno::EIO));
+            }
+        };
+        let Some(file) = uploads.staging.get(id) else { return Some(Err(Errno::EIO)) };
+        extension.replacing(&folder_path, name, asset_id);
+        note_folder(&uploads.folders, parent, FolderUploads::touched);
+        self.inodes.lock().expect("inode table lock").rebind(inode, MountNode::Staged(id), staged_kind(&file));
+        Some(Ok(handle))
     }
 
     fn parent_folder(&self, parent: INodeNo) -> Result<(NodeKey, PathBuf), Errno> {
@@ -901,8 +943,18 @@ where
                 None => reply.error(Errno::ENOENT),
             };
         }
-        // The library's files are read-only views; only what is being uploaded (above) may be written.
+        // The library's files are read-only views; only what is being uploaded (above) may be written, and a picture of
+        // an extension that takes new versions, opened to be written from its start: the new bytes are staged under its
+        // name and go up at close as a new version of it.
         if access_mode != libc::O_RDONLY {
+            if flags.0 & libc::O_TRUNC != 0 {
+                if let Some(opened) = self.open_new_version(inode.0, record.as_ref()) {
+                    return match opened {
+                        Ok(handle) => reply.opened(FileHandle(handle), FopenFlags::empty()),
+                        Err(errno) => reply.error(errno),
+                    };
+                }
+            }
             return reply.error(Errno::EROFS);
         }
         if inode.0 != INodeNo::ROOT.0 {
@@ -1262,11 +1314,13 @@ where
         note_folder(&uploads.folders, &folder, FolderUploads::touched);
         let (staging, tree, inodes, filesystem) = (uploads.staging.clone(), self.tree.clone(), self.inodes.clone(), self.snapshot());
         let patience = self.listing_patience.clone();
+        // An extension may take a file of a picture's name as a new version of it (saving over).
+        let replacer = self.extension_at(&folder).filter(|(extension, path)| extension.replaces(path));
         self.spawn(async move {
-            // A name an Asset already has in this folder is taken.
+            // A name an Asset already has in this folder is taken, unless the extension takes it as a new version.
             match list_detached(tree, folder.clone(), within(LISTING_DEADLINE, 1), &patience).await {
-                Ok(Ok(entries)) if entries.iter().any(|entry| entry.name == name) => return reply.error(Errno::EEXIST),
-                Ok(Ok(_)) => {}
+                Ok(Ok(entries)) if replacer.is_none() && entries.iter().any(|entry| entry.name == name) => return reply.error(Errno::EEXIST),
+                Ok(Ok(entries)) => note_replaced(replacer.as_ref(), &entries, &name),
                 Ok(Err(error)) => return reply.error(errno_for(&error)),
                 Err(_) => return reply.error(Errno::EIO),
             }
@@ -1425,11 +1479,14 @@ where
         let (target, staging, tree, inodes) = (uploads.target.clone(), uploads.staging.clone(), self.tree.clone(), self.inodes.clone());
         let folders = uploads.folders.clone();
         let patience = self.listing_patience.clone();
+        // An extension may take a staged file renamed onto a picture's name as a new version of it (an editor saving to
+        // a temporary file, then renaming it over the original).
+        let replacer = self.extension_at(&new_folder).filter(|(extension, path)| extension.replaces(path));
         self.spawn(async move {
-            // An Asset's name in the target folder is taken (principle 8).
+            // An Asset's name in the target folder is taken (principle 8), unless the extension takes new versions.
             match list_detached(tree.clone(), new_folder.clone(), within(LISTING_DEADLINE, 1), &patience).await {
-                Ok(Ok(entries)) if entries.iter().any(|entry| entry.name == new_name) => return reply.error(Errno::EEXIST),
-                Ok(Ok(_)) => {}
+                Ok(Ok(entries)) if replacer.is_none() && entries.iter().any(|entry| entry.name == new_name) => return reply.error(Errno::EEXIST),
+                Ok(Ok(entries)) => note_replaced(replacer.as_ref(), &entries, &new_name),
                 Ok(Err(error)) => return reply.error(errno_for(&error)),
                 Err(_) => return reply.error(Errno::EIO),
             }
