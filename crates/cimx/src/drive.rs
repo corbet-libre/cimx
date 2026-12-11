@@ -376,7 +376,16 @@ impl Inner {
         match read_library(&self.client, false).await {
             Ok(library) => {
                 let (pictures, albums) = (library.pictures.len(), library.albums.len());
-                self.install(library);
+                // Laying out and writing the library down durably is blocking work: off the runtime's workers, so the
+                // visits waiting meanwhile are answered on time.
+                match self.me.upgrade() {
+                    Some(inner) => {
+                        if let Err(error) = tokio::task::spawn_blocking(move || inner.install(library)).await {
+                            log::warn!("laying out the library read failed: {error}");
+                        }
+                    }
+                    None => self.install(library),
+                }
                 let took = started.elapsed();
                 let report = format!("the library was read in {} ms: {pictures} pictures, {albums} albums", took.as_millis());
                 if took >= SLOW_READ {
