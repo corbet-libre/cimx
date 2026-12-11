@@ -190,6 +190,20 @@ pub struct NameRules {
     /// The fewest words of a name: a shorter one is filled from the answer's keywords.
     #[serde(default = "default_least_words")]
     pub least_words: usize,
+    /// The words of file names that machines give (cameras, phones, messengers, screenshot tools, generators): a file
+    /// name made only of these, digits and hexadecimal runs was given by no person, and gets the composed name.
+    #[serde(default = "default_machine_words")]
+    pub machine_words: Vec<String>,
+}
+
+fn default_machine_words() -> Vec<String> {
+    [
+        "img", "image", "dsc", "dscn", "dscf", "pxl", "mvimg", "vid", "video", "mov", "photo", "pic", "camphoto", "camvideo", "camera", "batch", "screenshot",
+        "screen", "shot", "recording", "screenrecording", "from", "at", "incoming", "ccti", "wa", "whatsapp", "signal", "telegram", "edited", "copy", "gopr",
+        "dji", "pano", "burst", "live", "export", "scan", "e",
+    ]
+    .map(str::to_owned)
+    .to_vec()
 }
 
 fn default_part_words() -> usize {
@@ -209,6 +223,7 @@ impl Default for NameRules {
             connectors: default_connectors(),
             part_words: default_part_words(),
             least_words: default_least_words(),
+            machine_words: default_machine_words(),
         }
     }
 }

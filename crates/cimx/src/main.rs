@@ -86,6 +86,10 @@ enum Command {
     Names {
         #[arg(long)]
         state: PathBuf,
+        /// The files instead: rename every described picture whose file name a machine made to its composed name, for
+        /// real (a dry run lists them).
+        #[arg(long)]
+        files: bool,
         #[arg(long)]
         apply: bool,
     },
@@ -211,7 +215,25 @@ fn run(cli: Cli) -> Result<()> {
                 eprintln!("{}", if preview { "preview: model calls under the meter, nothing written to the Gallery" } else { "dry run: no model call, nothing written" });
             }
         }
-        Command::Names { state, apply } => {
+        Command::Names { state, files: true, apply } => {
+            let planned = runtime.block_on(cimx::filenames::plan(&client, &declaration, &state))?;
+            if !apply {
+                for item in &planned {
+                    println!("{}\t{} -> {}", item.id, item.old, item.new);
+                }
+                eprintln!("{} file(s) would be renamed (dry run; --apply to rename)", planned.len());
+            } else {
+                let done = runtime.block_on(cimx::filenames::apply(&client, &state, &planned));
+                for (item, result) in &done {
+                    match result {
+                        Ok(new_id) => println!("{}\t{} -> {}\t{new_id}", item.id, item.old, item.new),
+                        Err(error) => println!("{}\t{} -> {}\tnot renamed: {error}", item.id, item.old, item.new),
+                    }
+                }
+                eprintln!("{} of {} renamed", done.iter().filter(|(_, result)| result.is_ok()).count(), done.len());
+            }
+        }
+        Command::Names { state, files: false, apply } => {
             let changed = runtime.block_on(cimx::describe::recompose(&client, &declaration, &state, apply))?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&changed)?);

@@ -105,6 +105,16 @@ pub fn verdicts(state: &Path) -> BTreeMap<String, Verdict> {
     std::fs::read(verdicts_file(state)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
+/// A picture renamed for real has a new id: its verdict moves with it.
+pub fn renamed(state: &Path, old_id: &str, new_id: &str) -> std::io::Result<()> {
+    let mut all = verdicts(state);
+    if let Some(verdict) = all.remove(old_id) {
+        all.insert(new_id.to_owned(), verdict);
+        keep(state, &all)?;
+    }
+    Ok(())
+}
+
 pub fn keep(state: &Path, verdicts: &BTreeMap<String, Verdict>) -> std::io::Result<()> {
     crate::drive::write_durably(&verdicts_file(state), &serde_json::to_vec_pretty(verdicts).map_err(std::io::Error::other)?)
 }

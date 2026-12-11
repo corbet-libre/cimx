@@ -8,6 +8,7 @@ pub mod classify;
 pub mod declaration;
 pub mod describe;
 pub mod drive;
+pub mod filenames;
 pub mod gallery;
 pub mod keep;
 pub mod layout;

@@ -204,7 +204,8 @@ pub async fn preflight(client: &Client, id: &str, new_name: &str) -> anyhow::Res
     }
     let albums = client.albums_where(&immich_api::AlbumFilter { containing_asset: Some(id.to_owned()), ..immich_api::AlbumFilter::default() }).await?;
     for album in &albums {
-        if album.shared || !album.members.is_empty() {
+        // Another account in the album may hold favourites, comments or likes on it (a share link's visitors hold none).
+        if album.members.iter().any(|member| member.user.id != me) {
             return Ok(Err(Refusal(format!("the album `{}` is shared: other people may hold favourites, comments or likes on it", album.name))));
         }
         let filter = immich_api::ActivityFilter { asset_id: Some(id.to_owned()), ..immich_api::ActivityFilter::default() };
@@ -385,6 +386,9 @@ pub async fn rename(client: &Client, state: &Path, id: &str, new_name: &str, opt
                 journal.step = Step::Done;
                 save(state, &journal)?;
                 std::fs::remove_file(&held).ok();
+                // What the describing and the classifier keep under the old id follows the picture.
+                crate::describe::renamed(state, id, &new_id)?;
+                crate::classify::renamed(state, id, &new_id)?;
                 return Ok(new_id);
             }
             Step::Done => return journal.new_id.clone().ok_or_else(|| anyhow::anyhow!("a finished rename without its new id")),

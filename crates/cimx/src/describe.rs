@@ -580,6 +580,16 @@ fn done_file(state: &Path) -> std::path::PathBuf {
     state.join("described.json")
 }
 
+/// A picture renamed for real has a new id: what was kept under the old one now belongs to the new one.
+pub fn renamed(state: &Path, old_id: &str, new_id: &str) -> std::io::Result<()> {
+    let mut done = described(state);
+    if done.remove(old_id) {
+        done.insert(new_id.to_owned());
+        crate::drive::write_durably(&done_file(state), &serde_json::to_vec(&done).map_err(std::io::Error::other)?)?;
+    }
+    Ok(())
+}
+
 /// The pictures this machinery described, as kept in the state folder.
 pub fn described(state: &Path) -> BTreeSet<String> {
     std::fs::read(done_file(state)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()

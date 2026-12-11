@@ -462,6 +462,17 @@ pub async fn serve(
                         Ok(described) => log::info!("describing pass: {described} described"),
                         Err(error) => log::warn!("describing pass failed: {error}"),
                     }
+                    // Machine names applied to the files, where renames are on and share the describing state.
+                    if renames.as_deref() == Some(describer.state.as_path()) {
+                        let _held = lock.lock().await;
+                        match crate::filenames::plan(&client, &declaration, &describer.state).await {
+                            Ok(planned) => {
+                                let done = crate::filenames::apply(&client, &describer.state, &planned).await;
+                                log::info!("names: {} of {} files renamed", done.iter().filter(|(_, result)| result.is_ok()).count(), done.len());
+                            }
+                            Err(error) => log::warn!("names: {error}"),
+                        }
+                    }
                 }
             }));
         }
