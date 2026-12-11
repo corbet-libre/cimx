@@ -71,6 +71,12 @@ The first commit is 1.0.0, and every later one bumps from there:
 | anything else (`fix:`, `docs:`, `chore:`, ...) | patch |
 | `!no-release` anywhere in the subject (`docs: fix a README typo !no-release`) | none, and no release |
 
+The Forgejo release (`ccid release`, `.ci/release-build.sh`) reads the committed `Cargo.toml`, so before one is
+dispatched the version is stamped in a commit of its own: `ci/version.sh --stamp`, refresh `Cargo.lock` offline
+(`cargo update --workspace --offline`), commit with a subject such as `chore: stamp the version 2.68.0 !no-release`. The
+marked commit is not counted, so the stamp stays equal to what `ci/version.sh` prints, and the release script refuses a
+Cargo.toml that disagrees with the history.
+
 A `BREAKING CHANGE` footer is not scanned. Mark breaking changes with `!` in the subject.
 
 `!no-release` is for changes that need no new version: the download page (`site/`), docs that need not reach users

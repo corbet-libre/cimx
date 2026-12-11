@@ -520,6 +520,15 @@ You need an Immich server at v3.2 or later (the current and previous minor relea
 (`fuse3`, which the packages pull in), and a keyring for the desktop. Other ways to install, and building the
 apps from source: [WORKFLOWS.md](WORKFLOWS.md#1-install).
 
+### Static Linux binaries (Forgejo)
+
+Each release on this forge, `https://git.corbet.ch/corbet-libre/cimx/releases`, holds the drive and the command line as
+two static x86_64 Linux executables, `immich-mount-v<version>-x86_64-unknown-linux-musl` and
+`cimx-v<version>-x86_64-unknown-linux-musl`, and `SHA256SUMS`. They need nothing installed beyond FUSE 3 for the drive
+(`fusermount3`), and they are what packagers fetch by version and checksum. They are built only when a release is
+dispatched (`ccid release`), from a commit that carries its stamped version (`ci/version.sh --stamp`, committed with
+`!no-release`; see AGENTS.md, "Versioning").
+
 ### macOS
 
 For macOS 14 or later, on Apple silicon and Intel, signed and notarized by Apple. With Homebrew:
