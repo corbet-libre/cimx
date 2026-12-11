@@ -144,15 +144,29 @@ retried once in plain JSON mode. The caption and its keywords go into the pictur
 members'), but only over an empty description, a camera or app placeholder, or the text this machinery wrote last; a
 person's text is never replaced. The whole record goes into the picture's key-value metadata under `cimx.describe`.
 
+Two seams are declared data, so the order of classifying and describing can change without code: a picture's
+category is an input (today its first top folder tag, else `unknown`; later wherever a classifier puts it) and can
+be an output (a field of kind `category`, answered from the closed list `categories`). The category's profile says
+whether its pictures reach the paid model at all, and gives the prompt, the answer's fields and the templates of the
+description and of a name. A category without a profile uses `default`; an undeclared `default` is the built-in one
+(prompt p1, fields caption, setting, subject, keywords, medium and people).
+
 ```toml
 [describe]
 language = "English"                         # of captions and keywords
 neurons_per_day = 2000
-categories = { screenshot = ["screenshots"] } # a closed list, by top folder tags; anything else is "default"
+categories = ["document", "chat", "other"]   # what a field of kind "category" may answer
 
-[describe.profiles.screenshot]
+[describe.profiles.screenshots]              # pictures that come with the category "screenshots"
+prompt = "Say in {language} what this screen shows, as JSON."
+fields = { app = "word", kind = "category", summary = "text" }   # text, word, words, phrases, count, category
+description = "{summary}"
+name = "{app} {kind}"                        # kept in the record; renaming is a later step
 text_only_from = 40                          # with this much read text, the picture itself is not sent
 max_tokens = 150
+
+[describe.profiles.unknown]
+model = false                                # never sent to the paid model
 ```
 
 ### Commands

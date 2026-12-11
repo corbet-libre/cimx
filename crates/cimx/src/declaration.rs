@@ -19,8 +19,6 @@
 //! ```
 
 use std::collections::{BTreeMap, HashMap};
-#[cfg(test)]
-use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +40,12 @@ pub struct Declaration {
 }
 
 /// How pictures are described: the language, the daily ceiling, and per category a profile.
+///
+/// Order-neutral seams: a picture's category is an optional input (today the first top folder tag it carries, else
+/// `unknown`; later wherever a classifier puts it) and an optional output (a profile field of kind `category`). Each
+/// category's profile says whether its pictures reach the paid model at all, the prompt, the answer's fields, and how
+/// the description and a name are put together from them. A category without a profile uses `default`, and a
+/// `default` not declared is the built-in one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Describe {
@@ -51,18 +55,16 @@ pub struct Describe {
     /// The provider's units a day, at most.
     #[serde(default = "default_ceiling")]
     pub neurons_per_day: u32,
-    /// Categories, a closed list: each by the top folder tags that put a picture in it. A picture in none is in
-    /// `default`. Who decides the category (these tags, or later a classifier choosing from this same list) is a seam.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub categories: BTreeMap<String, Vec<String>>,
-    /// Per category, how its pictures are described; a category without one uses `default`.
+    /// The categories a field of kind `category` may answer (a closed list); empty: no such field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, Profile>,
 }
 
 impl Default for Describe {
     fn default() -> Describe {
-        Describe { language: default_language(), neurons_per_day: default_ceiling(), categories: BTreeMap::new(), profiles: BTreeMap::new() }
+        Describe { language: default_language(), neurons_per_day: default_ceiling(), categories: Vec::new(), profiles: BTreeMap::new() }
     }
 }
 
@@ -74,12 +76,48 @@ fn default_ceiling() -> u32 {
     2000
 }
 
-/// How the pictures of one category are described.
+fn yes() -> bool {
+    true
+}
+
+/// The kinds of an answer's field, each with its check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldKind {
+    /// Plain text, at most 240 characters.
+    Text,
+    /// One lowercase word, a to z, 2 to 20 letters.
+    Word,
+    /// One or two such words.
+    Words,
+    /// 3 to 8 lowercase words or short phrases.
+    Phrases,
+    /// A number from 0 to 99.
+    Count,
+    /// One of the declared categories.
+    Category,
+}
+
+/// How the pictures of one category are described. Every part left out takes the built-in default's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
-    /// With at least this many characters of text the Gallery read in the picture, the picture itself is not sent:
-    /// the call is made from the facts and the text alone. `None`: the picture is always sent.
+    /// Whether its pictures reach the paid model at all.
+    #[serde(default = "yes")]
+    pub model: bool,
+    /// The system prompt; `{language}` is replaced by the declared language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// The answer's fields and their kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<BTreeMap<String, FieldKind>>,
+    /// The description written from the fields: `{field}`, a list field joined with ", ".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// A name put together from the fields, kept in the record (renaming is a later step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// With at least this many characters of text the Gallery read in the picture, the picture itself is not sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_only_from: Option<usize>,
     /// The answer's token cap.
@@ -89,7 +127,7 @@ pub struct Profile {
 
 impl Default for Profile {
     fn default() -> Profile {
-        Profile { text_only_from: None, max_tokens: default_tokens() }
+        Profile { model: true, prompt: None, fields: None, description: None, name: None, text_only_from: None, max_tokens: default_tokens() }
     }
 }
 
@@ -98,12 +136,7 @@ fn default_tokens() -> u32 {
 }
 
 impl Describe {
-    /// The category of a picture with these tags: the first declared whose tags it carries, else `default`.
-    pub fn category(&self, tags: &std::collections::BTreeSet<String>) -> &str {
-        self.categories.iter().find(|(_, wanted)| wanted.iter().any(|tag| tags.contains(tag))).map_or("default", |(name, _)| name.as_str())
-    }
-
-    /// The profile of a category.
+    /// The profile of a category, else `default`, else the built-in one.
     pub fn profile(&self, category: &str) -> Profile {
         self.profiles.get(category).or_else(|| self.profiles.get("default")).cloned().unwrap_or_default()
     }
@@ -319,14 +352,20 @@ impl Declaration {
         }
         let declared = self.tags();
         let top: Vec<&str> = self.folders.iter().map(TopFolder::tag).collect();
-        let bad_describe = DeclarationError::BadDescribe;
-        for (category, tags) in &self.describe.categories {
-            if let Some(tag) = tags.iter().find(|tag| !top.contains(&tag.as_str())) {
-                return Err(bad_describe(format!("the category `{category}` names `{tag}`, which is no top folder's tag")));
+        for (name, profile) in &self.describe.profiles {
+            let bad = |problem: String| DeclarationError::BadDescribe(format!("the profile `{name}`: {problem}"));
+            let fields = profile.fields.clone().unwrap_or_default();
+            if fields.values().any(|kind| *kind == FieldKind::Category) && self.describe.categories.is_empty() {
+                return Err(bad("a field of kind category needs the declared categories".to_owned()));
             }
-        }
-        if let Some(profile) = self.describe.profiles.keys().find(|name| *name != "default" && !self.describe.categories.contains_key(*name)) {
-            return Err(bad_describe(format!("a profile for `{profile}`, which is no declared category")));
+            for template in [&profile.description, &profile.name].into_iter().flatten() {
+                for part in template.split('{').skip(1) {
+                    let field = part.split('}').next().unwrap_or_default();
+                    if profile.fields.is_some() && !fields.contains_key(field) {
+                        return Err(bad(format!("`{{{field}}}` is not one of its fields")));
+                    }
+                }
+            }
         }
         for (index, rule) in self.rules.iter().enumerate() {
             let bad = |problem: String| DeclarationError::BadRule { index: index + 1, problem };
@@ -461,17 +500,19 @@ mod tests {
     }
 
     #[test]
-    fn describing_has_defaults_and_categories_pick_profiles() {
+    fn describing_has_defaults_and_declared_profiles() {
         let plain = Declaration::parse(EXAMPLE).unwrap();
         assert_eq!((plain.describe.language.as_str(), plain.describe.neurons_per_day), ("English", 2000));
-        let text = format!("{EXAMPLE}\n[describe]\nlanguage = \"German\"\ncategories = {{ screenshot = [\"screenshots\"] }}\n[describe.profiles.screenshot]\ntext_only_from = 40\n");
+        assert_eq!(plain.describe.profile("screenshots"), Profile::default(), "the built-in default");
+        let text = format!(
+            "{EXAMPLE}\n[describe]\ncategories = [\"document\", \"photo\"]\n[describe.profiles.screenshots]\nmodel = false\n\
+             [describe.profiles.default]\nfields = {{ caption = \"text\", kind = \"category\" }}\ndescription = \"{{caption}}\"\nname = \"{{kind}}\"\n"
+        );
         let declared = Declaration::parse(&text).unwrap();
-        let tags = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<BTreeSet<String>>();
-        assert_eq!(declared.describe.category(&tags(&["screenshots", "laptop"])), "screenshot");
-        assert_eq!(declared.describe.category(&tags(&["photos"])), "default");
-        assert_eq!(declared.describe.profile("screenshot").text_only_from, Some(40));
-        assert_eq!(declared.describe.profile("default").max_tokens, 150);
-        assert!(Declaration::parse(&format!("{EXAMPLE}\n[describe.profiles.memes]\nmax_tokens = 100\n")).is_err(), "no such category");
+        assert!(!declared.describe.profile("screenshots").model);
+        assert_eq!(declared.describe.profile("photos").fields.unwrap()["kind"], FieldKind::Category);
+        let wrong = text.replace("name = \"{kind}\"", "name = \"{place}\"");
+        assert!(matches!(Declaration::parse(&wrong), Err(DeclarationError::BadDescribe(_))));
     }
 
     #[test]

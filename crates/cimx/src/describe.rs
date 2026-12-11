@@ -1,12 +1,15 @@
-//! Describing pictures: one model call per picture (one per stack), within the daily meter, the caption in the
-//! picture's description and the whole record in its key-value metadata (`cimx.describe`).
+//! Describing pictures: one model call per picture (one per stack), within the daily meter, the description in the
+//! picture's description field and the whole record in its key-value metadata (`cimx.describe`).
 //!
-//! The category of a picture picks its profile (declared data): which category comes from the declaration's closed
-//! list, today by top folder tags; a classifier choosing from the same list can take that place later. The order of
-//! work does not depend on it: newest taken first. A person's description is never overwritten: only an empty one, a
-//! camera's or app's placeholder, or exactly the text this machinery wrote last (by its hash) is replaced.
+//! Two seams, as declared data (`[describe]` in the declaration): a picture's category is an optional input (today
+//! its first top folder tag, else `unknown`; later wherever a classifier puts it) and an optional output (a profile
+//! field of kind `category`). The category's profile says whether the picture reaches the paid model at all, the
+//! prompt, the answer's fields, and the templates of the description and of a name; what it leaves out is the
+//! built-in default (the measured prompt p1). The order of work does not depend on the category: newest taken first.
+//! A person's description is never overwritten: only an empty one, a camera's or app's placeholder, or exactly the
+//! text this machinery wrote last (by its hash) is replaced.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use base64::Engine;
@@ -14,7 +17,7 @@ use chrono::{Datelike, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::declaration::{Declaration, Profile};
+use crate::declaration::{Declaration, FieldKind, Profile};
 use crate::meter::Meter;
 
 pub const PROMPT: &str = "p1";
@@ -27,6 +30,56 @@ const OUTPUT_UNITS: f64 = 27273.0 / 1_000_000.0;
 const PICTURE_TOKENS: f64 = 300.0;
 const DENIED: [&str; 7] = ["photo", "picture", "image", "screenshot", "unknown", "untitled", "misc"];
 const PLACEHOLDERS: [&str; 3] = ["screenshot", "sony dsc", "olympus digital camera"];
+
+/// The built-in prompt (p1); `{language}` is replaced by the declared language.
+pub const DEFAULT_PROMPT: &str = "You describe one picture from a private photo library so that it can be found by search and given a short file name.
+You receive facts the gallery already knows: date, season, place, names of people, camera, and text read in the picture. Trust them. Never invent names, places or dates that are neither given nor plainly visible.
+Answer with JSON only, in {language}:
+- caption: one or two plain sentences, at most 200 characters, saying what is shown and where. Use a person's name only if it is listed under \"people named\"; otherwise say \"a man\", \"two children\" and so on.
+- setting: one lowercase word for the kind of place shown (for example lake, mountains, street, kitchen, office, restaurant, beach, garden, browser, chat).
+- subject: one or two lowercase words for the main subject (for example sunset, birthday, cat, pizza, train, invoice, map). Plain letters a-z only, no dates, never the words photo, picture, image or screenshot.
+- keywords: 3 to 8 lowercase words or two-word phrases: objects, activity, scene, light, mood. No dates, no names.
+- medium: one lowercase word for what the picture is (for example photo, screenshot, scan, drawing, render, meme).
+- people: the number of people clearly visible (0 if none).";
+/// The built-in description template.
+pub const DEFAULT_DESCRIPTION: &str = "{caption}\nKeywords: {keywords}.";
+
+/// The built-in fields (those of p1).
+pub fn default_fields() -> BTreeMap<String, FieldKind> {
+    [("caption", FieldKind::Text), ("setting", FieldKind::Word), ("subject", FieldKind::Words), ("keywords", FieldKind::Phrases), ("medium", FieldKind::Word), ("people", FieldKind::Count)]
+        .into_iter()
+        .map(|(name, kind)| (name.to_owned(), kind))
+        .collect()
+}
+
+/// A profile with every part it left out taken from the built-in default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolved {
+    pub model: bool,
+    pub prompt: String,
+    pub fields: BTreeMap<String, FieldKind>,
+    pub description: String,
+    pub name: Option<String>,
+    pub text_only_from: Option<usize>,
+    pub max_tokens: u32,
+}
+
+pub fn resolve(profile: &Profile, language: &str) -> Resolved {
+    Resolved {
+        model: profile.model,
+        prompt: profile.prompt.clone().unwrap_or_else(|| DEFAULT_PROMPT.to_owned()).replace("{language}", language),
+        fields: profile.fields.clone().unwrap_or_else(default_fields),
+        description: profile.description.clone().unwrap_or_else(|| DEFAULT_DESCRIPTION.to_owned()),
+        name: profile.name.clone(),
+        text_only_from: profile.text_only_from,
+        max_tokens: profile.max_tokens,
+    }
+}
+
+/// The category a picture comes with, today: its first top folder tag (in the declaration's order), else `unknown`.
+pub fn category_of(declaration: &Declaration, tags: &BTreeSet<String>) -> String {
+    declaration.folders.iter().map(|folder| folder.tag()).find(|tag| tags.contains(*tag)).unwrap_or("unknown").to_owned()
+}
 
 /// What the Gallery knows of a picture, handed to the model so it need not guess.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,103 +115,105 @@ impl Facts {
     }
 }
 
-fn system(language: &str) -> String {
-    format!(
-        "You describe one picture from a private photo library so that it can be found by search and given a short file name.\n\
-You receive facts the gallery already knows: date, season, place, names of people, camera, and text read in the picture. Trust them. Never invent names, places or dates that are neither given nor plainly visible.\n\
-Answer with JSON only, in {language}:\n\
-- caption: one or two plain sentences, at most 200 characters, saying what is shown and where. Use a person's name only if it is listed under \"people named\"; otherwise say \"a man\", \"two children\" and so on.\n\
-- setting: one lowercase word for the kind of place shown (for example lake, mountains, street, kitchen, office, restaurant, beach, garden, browser, chat).\n\
-- subject: one or two lowercase words for the main subject (for example sunset, birthday, cat, pizza, train, invoice, map). Plain letters a-z only, no dates, never the words photo, picture, image or screenshot.\n\
-- keywords: 3 to 8 lowercase words or two-word phrases: objects, activity, scene, light, mood. No dates, no names.\n\
-- medium: one lowercase word for what the picture is (for example photo, screenshot, scan, drawing, render, meme).\n\
-- people: the number of people clearly visible (0 if none)."
-    )
-}
-
-fn schema() -> Value {
-    json!({"type":"object","additionalProperties":false,
-        "required":["caption","setting","subject","keywords","medium","people"],
-        "properties":{
-            "caption":{"type":"string","maxLength":240},
-            "setting":{"type":"string","pattern":"^[a-z]{2,20}$"},
-            "subject":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"string","pattern":"^[a-z]{2,20}$"}},
-            "keywords":{"type":"array","minItems":3,"maxItems":8,"items":{"type":"string","maxLength":30}},
-            "medium":{"type":"string","pattern":"^[a-z]{3,15}$"},
-            "people":{"type":"integer","minimum":0,"maximum":99}}})
+fn schema(fields: &BTreeMap<String, FieldKind>, categories: &[String]) -> Value {
+    let properties: serde_json::Map<String, Value> = fields
+        .iter()
+        .map(|(name, kind)| {
+            let rule = match kind {
+                FieldKind::Text => json!({"type":"string","maxLength":240}),
+                FieldKind::Word => json!({"type":"string","pattern":"^[a-z]{2,20}$"}),
+                FieldKind::Words => json!({"type":"array","minItems":1,"maxItems":2,"items":{"type":"string","pattern":"^[a-z]{2,20}$"}}),
+                FieldKind::Phrases => json!({"type":"array","minItems":3,"maxItems":8,"items":{"type":"string","maxLength":30}}),
+                FieldKind::Count => json!({"type":"integer","minimum":0,"maximum":99}),
+                FieldKind::Category => json!({"type":"string","enum": categories}),
+            };
+            (name.clone(), rule)
+        })
+        .collect();
+    json!({"type":"object","additionalProperties":false,"required": fields.keys().collect::<Vec<_>>(),"properties": properties})
 }
 
 /// The request body. The retry (`strict = false`) asks for plain JSON at temperature 0: the one failure seen came from
 /// the strict schema mode.
-pub fn request(language: &str, facts: &Facts, picture: Option<&[u8]>, max_tokens: u32, strict: bool) -> Value {
+pub fn request(profile: &Resolved, categories: &[String], facts: &Facts, picture: Option<&[u8]>, strict: bool) -> Value {
     let mut content = vec![json!({"type":"text","text": format!("Facts the gallery already knows:\n{}", facts.lines())})];
     if let Some(bytes) = picture {
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         content.push(json!({"type":"image_url","image_url":{"url": format!("data:image/jpeg;base64,{data}")}}));
     }
     let format = if strict {
-        json!({"type":"json_schema","json_schema":{"name":"description","schema": schema(),"strict":true}})
+        json!({"type":"json_schema","json_schema":{"name":"description","schema": schema(&profile.fields, categories),"strict":true}})
     } else {
         json!({"type":"json_object"})
     };
     json!({
-        "messages": [{"role":"system","content": system(language)}, {"role":"user","content": content}],
+        "messages": [{"role":"system","content": profile.prompt}, {"role":"user","content": content}],
         "response_format": format,
         "chat_template_kwargs": {"enable_thinking": false},
-        "max_completion_tokens": max_tokens,
+        "max_completion_tokens": profile.max_tokens,
         "temperature": if strict { 0.2 } else { 0.0 },
     })
 }
 
 /// The worst case of a call, reserved before it is made.
-pub fn estimate(facts: &Facts, picture: bool, max_tokens: u32, language: &str) -> f64 {
-    let characters = (system(language).len() + facts.lines().len()) as f64;
-    (characters / 3.0 + if picture { PICTURE_TOKENS } else { 0.0 }) * INPUT_UNITS + f64::from(max_tokens) * OUTPUT_UNITS
+pub fn estimate(profile: &Resolved, facts: &Facts, picture: bool) -> f64 {
+    let characters = (profile.prompt.len() + facts.lines().len()) as f64;
+    (characters / 3.0 + if picture { PICTURE_TOKENS } else { 0.0 }) * INPUT_UNITS + f64::from(profile.max_tokens) * OUTPUT_UNITS
 }
 
-/// The model's answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Answer {
-    pub caption: String,
-    pub setting: String,
-    pub subject: Vec<String>,
-    pub keywords: Vec<String>,
-    pub medium: String,
-    pub people: u32,
+/// The model's answer: its fields by name.
+pub type Answer = serde_json::Map<String, Value>;
+
+fn word(text: &str) -> bool {
+    (2..=20).contains(&text.len()) && text.chars().all(|character| character.is_ascii_lowercase())
 }
 
-fn word(text: &str, low: usize, high: usize) -> bool {
-    (low..=high).contains(&text.len()) && text.chars().all(|character| character.is_ascii_lowercase())
-}
-
-/// The answer of a provider response, and the units it cost; an answer that hit the cap, is no JSON or breaks the
-/// schema or the deny list is an error (worth the one retry).
-pub fn check(response: &Value, max_tokens: u32) -> (Result<Answer, String>, f64) {
+/// The answer of a provider response, and the units it cost; an answer that hit the cap, is no JSON or breaks a
+/// field's kind is an error (worth the one retry).
+pub fn check(response: &Value, profile: &Resolved, categories: &[String]) -> (Result<Answer, String>, f64) {
     let result = response.get("result").unwrap_or(response);
     let usage = &result["usage"];
     let (input, output) = (usage["prompt_tokens"].as_f64().unwrap_or(0.0), usage["completion_tokens"].as_f64().unwrap_or(0.0));
     let units = usage["neurons"].as_f64().unwrap_or(input * INPUT_UNITS + output * OUTPUT_UNITS);
     let answer = (|| {
-        if output >= f64::from(max_tokens) {
+        if output >= f64::from(profile.max_tokens) {
             return Err("the answer ran to the cap".to_owned());
         }
         let content = result["choices"][0]["message"]["content"].as_str().ok_or("no answer text")?;
         let answer: Answer = serde_json::from_str(content.trim()).map_err(|error| format!("not the answer's JSON: {error}"))?;
-        let words_ok = word(&answer.setting, 2, 20) && word(&answer.medium, 3, 15) && (1..=2).contains(&answer.subject.len()) && answer.subject.iter().all(|subject| word(subject, 2, 20));
-        if !words_ok || !(3..=8).contains(&answer.keywords.len()) || answer.caption.is_empty() || answer.caption.len() > 240 {
-            return Err("the answer breaks the schema".to_owned());
-        }
-        if DENIED.contains(&answer.setting.as_str()) || answer.subject.iter().any(|subject| DENIED.contains(&subject.as_str())) {
-            return Err("a denied word as setting or subject".to_owned());
+        for (name, kind) in &profile.fields {
+            let value = answer.get(name).ok_or_else(|| format!("no field {name}"))?;
+            let items = || value.as_array().map(|items| items.iter().map(|item| item.as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>());
+            let fits = match kind {
+                FieldKind::Text => value.as_str().is_some_and(|text| !text.trim().is_empty() && text.len() <= 240),
+                FieldKind::Word => value.as_str().is_some_and(word),
+                // Name words: never a word that says nothing (photo, image, unknown, ...).
+                FieldKind::Words => items().is_some_and(|items| (1..=2).contains(&items.len()) && items.iter().all(|item| word(item) && !DENIED.contains(&item.as_str()))),
+                FieldKind::Phrases => items().is_some_and(|items| (3..=8).contains(&items.len()) && items.iter().all(|item| !item.is_empty() && item.len() <= 30)),
+                FieldKind::Count => value.as_u64().is_some_and(|count| count <= 99),
+                FieldKind::Category => value.as_str().is_some_and(|text| categories.iter().any(|category| category == text)),
+            };
+            if !fits {
+                return Err(format!("the field {name} breaks its kind"));
+            }
         }
         Ok(answer)
     })();
     (answer, units)
 }
 
-/// The description written for an answer: the caption, then its keywords.
-pub fn description_of(answer: &Answer) -> String {
-    format!("{}\nKeywords: {}.", answer.caption.trim(), answer.keywords.join(", "))
+/// A template filled from an answer: `{field}`; a list is joined with ", ".
+pub fn render(template: &str, answer: &Answer) -> String {
+    let mut out = template.to_owned();
+    for (name, value) in answer {
+        let text = match value {
+            Value::String(text) => text.trim().to_owned(),
+            Value::Array(items) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+            other => other.to_string(),
+        };
+        out = out.replace(&format!("{{{name}}}"), &text);
+    }
+    out
 }
 
 /// A stable short hash of a text (FNV-1a, 64 bits), to know our own text again.
@@ -185,10 +240,15 @@ pub struct Record {
     pub v: u32,
     pub prompt: String,
     pub model: String,
+    /// The category the picture came with (the seam's input).
     pub category: String,
+    /// The category the answer gave, where its profile asks for one (the seam's output).
+    pub category_found: Option<String>,
     pub text_only: bool,
     pub facts: String,
     pub answer: Option<Answer>,
+    /// The name the profile's template makes of the answer (renaming is a later step).
+    pub name: Option<String>,
     pub wrote: Option<String>,
     pub from: Option<String>,
     pub status: String,
@@ -210,7 +270,7 @@ impl Provider {
     }
 }
 
-/// One picture of a run: planned (dry run) or done.
+/// One picture of a run: planned (dry run), not sent (its profile keeps it from the model), or done.
 #[derive(Debug, Clone, Serialize)]
 pub struct Item {
     pub id: String,
@@ -271,8 +331,22 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
     let mut planned = run.used_today;
     for asset in stills.into_iter().take(limit) {
         let tags = library.pictures.get(&asset.id).map(|picture| picture.tags.clone()).unwrap_or_default();
-        let category = settings.category(&tags).to_owned();
-        let profile: Profile = settings.profile(&category);
+        let category = category_of(declaration, &tags);
+        let profile = resolve(&settings.profile(&category), &settings.language);
+        let mut item = Item {
+            id: asset.id.clone(),
+            category: category.clone(),
+            text_only: false,
+            estimate: 0.0,
+            members: members.get(&asset.id).map_or(0, Vec::len),
+            status: "planned".to_owned(),
+            neurons: 0.0,
+        };
+        if !profile.model {
+            item.status = "not-sent".to_owned();
+            run.items.push(item);
+            continue;
+        }
         let text: Vec<String> = client.asset_ocr(&asset.id).await.unwrap_or_default().into_iter().map(|read| read.text).collect();
         let facts = Facts {
             taken: asset.local_date_time,
@@ -280,34 +354,27 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             camera: crate::gallery::camera_of(&asset),
             text: text.join(" "),
         };
-        let text_only = profile.text_only_from.is_some_and(|least| facts.text.chars().count() >= least);
-        let estimate = estimate(&facts, !text_only, profile.max_tokens, &settings.language);
-        let mut item = Item {
-            id: asset.id.clone(),
-            category: category.clone(),
-            text_only,
-            estimate,
-            members: members.get(&asset.id).map_or(0, Vec::len),
-            status: "planned".to_owned(),
-            neurons: 0.0,
-        };
+        item.text_only = profile.text_only_from.is_some_and(|least| facts.text.chars().count() >= least);
+        item.estimate = estimate(&profile, &facts, !item.text_only);
         let Some(provider) = provider else {
-            if planned + estimate > run.ceiling {
+            if planned + item.estimate > run.ceiling {
                 break;
             }
-            planned += estimate;
+            planned += item.estimate;
             run.items.push(item);
             continue;
         };
-        let picture = if text_only { None } else { Some(client.thumbnail(&asset.id, immich_api::ThumbnailSize::Preview).await?.0.to_vec()) };
+        let picture = if item.text_only { None } else { Some(client.thumbnail(&asset.id, immich_api::ThumbnailSize::Preview).await?.0.to_vec()) };
         let mut record = Record {
             v: 1,
             prompt: PROMPT.to_owned(),
             model: MODEL.to_owned(),
             category,
-            text_only,
+            category_found: None,
+            text_only: item.text_only,
             facts: hash(&facts.lines()),
             answer: None,
+            name: None,
             wrote: None,
             from: None,
             status: "failed".to_owned(),
@@ -316,16 +383,19 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             at: Utc::now().to_rfc3339(),
         };
         for strict in [true, false] {
-            let Some(reservation) = meter.reserve(&format!("{}-{}", asset.id, record.attempts), estimate)? else { break };
+            let Some(reservation) = meter.reserve(&format!("{}-{}", asset.id, record.attempts), item.estimate)? else { break };
             record.attempts += 1;
-            let body = request(&settings.language, &facts, picture.as_deref(), profile.max_tokens, strict);
+            let body = request(&profile, &settings.categories, &facts, picture.as_deref(), strict);
             let (answer, units) = match provider.call(&body).await {
-                Ok(response) => check(&response, profile.max_tokens),
-                Err(error) => (Err(error.to_string()), estimate),
+                Ok(response) => check(&response, &profile, &settings.categories),
+                Err(error) => (Err(error.to_string()), item.estimate),
             };
             meter.settle(&reservation, units)?;
             record.neurons += units;
             if let Ok(answer) = answer {
+                record.category_found =
+                    profile.fields.iter().find(|(_, kind)| **kind == FieldKind::Category).and_then(|(name, _)| answer.get(name)).and_then(Value::as_str).map(str::to_owned);
+                record.name = profile.name.as_deref().map(|template| render(template, &answer));
                 record.answer = Some(answer);
                 record.status = "ok".to_owned();
                 break;
@@ -334,7 +404,7 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
         if record.attempts == 0 {
             break; // the meter is full for today
         }
-        imbibe(client, &asset, &mut record, members.get(&asset.id).map(Vec::as_slice).unwrap_or_default()).await?;
+        imbibe(client, &asset, &profile, &mut record, members.get(&asset.id).map(Vec::as_slice).unwrap_or_default()).await?;
         done.insert(asset.id.clone());
         crate::drive::write_durably(&done_file(state), &serde_json::to_vec(&done)?)?;
         item.status = record.status.clone();
@@ -345,26 +415,23 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
 }
 
 /// Write the description where it may be written (the picture and its stack's members) and the record of each.
-async fn imbibe(client: &immich_api::Client, asset: &immich_api::Asset, record: &mut Record, members: &[String]) -> anyhow::Result<()> {
-    let text = record.answer.as_ref().map(description_of);
-    for (id, current) in std::iter::once((asset.id.clone(), asset.description.clone())).chain(members.iter().map(|id| (id.clone(), None))) {
-        let current = match id == asset.id {
-            true => current,
-            false => client.asset(&id).await.ok().and_then(|member| member.description),
-        };
-        let ours = client.asset_metadata_entry(&id, METADATA_KEY).await.ok().and_then(|entry| entry.value["wrote"].as_str().map(str::to_owned));
+async fn imbibe(client: &immich_api::Client, asset: &immich_api::Asset, profile: &Resolved, record: &mut Record, members: &[String]) -> anyhow::Result<()> {
+    let text = record.answer.as_ref().map(|answer| render(&profile.description, answer));
+    for id in std::iter::once(&asset.id).chain(members) {
+        let current = if *id == asset.id { asset.description.clone() } else { client.asset(id).await.ok().and_then(|member| member.description) };
+        let ours = client.asset_metadata_entry(id, METADATA_KEY).await.ok().and_then(|entry| entry.value["wrote"].as_str().map(str::to_owned));
         let mut own = record.clone();
-        own.from = (id != asset.id).then(|| asset.id.clone());
+        own.from = (*id != asset.id).then(|| asset.id.clone());
         if let Some(text) = &text {
             if may_write(current.as_deref(), ours.as_deref()) {
-                client.update_asset(&id, &immich_api::AssetChanges { description: Some(text.clone()), ..immich_api::AssetChanges::default() }).await?;
+                client.update_asset(id, &immich_api::AssetChanges { description: Some(text.clone()), ..immich_api::AssetChanges::default() }).await?;
                 own.wrote = Some(hash(text));
             } else {
                 own.wrote = ours;
             }
         }
-        client.set_asset_metadata(&id, &[(METADATA_KEY.to_owned(), serde_json::to_value(&own)?)]).await?;
-        if id == asset.id {
+        client.set_asset_metadata(id, &[(METADATA_KEY.to_owned(), serde_json::to_value(&own)?)]).await?;
+        if *id == asset.id {
             *record = own;
         }
     }
@@ -385,20 +452,25 @@ mod tests {
         }
     }
 
+    fn default_profile() -> Resolved {
+        resolve(&Profile::default(), "English")
+    }
+
     #[test]
     fn the_request_carries_the_facts_the_language_and_the_caps() {
-        let body = request("German", &facts(""), Some(b"jpeg"), 150, true);
+        let profile = resolve(&Profile::default(), "German");
+        let body = request(&profile, &[], &facts(""), Some(b"jpeg"), true);
         assert_eq!(body["max_completion_tokens"], 150);
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
-        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert_eq!(body["response_format"]["json_schema"]["schema"]["required"].as_array().unwrap().len(), 6);
         assert!(body["messages"][0]["content"].as_str().unwrap().contains("JSON only, in German"));
         let user = &body["messages"][1]["content"];
         assert!(user[0]["text"].as_str().unwrap().contains("taken: August 2024, summer\nplace: Zug, Switzerland"));
         assert_eq!(user[1]["image_url"]["url"], "data:image/jpeg;base64,anBlZw==");
-        let retry = request("English", &facts("Total due"), None, 150, false);
+        let retry = request(&default_profile(), &[], &facts("Total due"), None, false);
         assert_eq!((retry["response_format"]["type"].as_str(), retry["temperature"].as_f64()), (Some("json_object"), Some(0.0)));
         assert_eq!(retry["messages"][1]["content"].as_array().unwrap().len(), 1, "text only: no picture");
-        let (with, without) = (estimate(&facts(""), true, 150, "English"), estimate(&facts(""), false, 150, "English"));
+        let (with, without) = (estimate(&default_profile(), &facts(""), true), estimate(&default_profile(), &facts(""), false));
         assert!(with > without && with < 15.0, "{with} {without}");
     }
 
@@ -410,29 +482,56 @@ mod tests {
         json!({"result": {"choices": [{"message": {"content": content}}], "usage": usage}, "success": true})
     }
 
+    const GOOD: &str = r#"{"caption":"A wide view of mountains above a lake in Zug.","setting":"lake","subject":["mountains","lake"],"keywords":["mountains","lake","calm water"],"medium":"photo","people":0}"#;
+
     #[test]
-    fn answers_are_checked_and_their_cost_read() {
-        let good = r#"{"caption":"A wide view of mountains above a lake in Zug.","setting":"lake","subject":["mountains","lake"],"keywords":["mountains","lake","calm water"],"medium":"photo","people":0}"#;
-        let (answer, units) = check(&response(good, 114, Some(8.84)), 150);
-        assert_eq!(answer.unwrap().setting, "lake");
+    fn answers_are_checked_against_the_profile_and_their_cost_read() {
+        let profile = default_profile();
+        let (answer, units) = check(&response(GOOD, 114, Some(8.84)), &profile, &[]);
+        let answer = answer.unwrap();
+        assert_eq!(answer["setting"], "lake");
         assert!((units - 8.84).abs() < 1e-9);
-        let (_, computed) = check(&response(good, 100, None), 150);
+        assert_eq!(render(&profile.description, &answer), "A wide view of mountains above a lake in Zug.\nKeywords: mountains, lake, calm water.");
+        let (_, computed) = check(&response(GOOD, 100, None), &profile, &[]);
         assert!((computed - (630.0 * INPUT_UNITS + 100.0 * OUTPUT_UNITS)).abs() < 1e-9, "without the provider's count, the price list's");
-        assert!(check(&response(&format!("{good}      "), 150, Some(11.5)), 150).0.is_err(), "ran to the cap");
-        assert!(check(&response("{\"caption\":", 50, None), 150).0.is_err());
-        assert!(check(&response(&good.replace("\"lake\",\"subject\"", "\"image\",\"subject\""), 100, None), 150).0.is_err(), "denied word");
+        assert!(check(&response(&format!("{GOOD}      "), 150, Some(11.5)), &profile, &[]).0.is_err(), "ran to the cap");
+        assert!(check(&response("{\"caption\":", 50, None), &profile, &[]).0.is_err());
+        assert!(check(&response(&GOOD.replace("[\"mountains\",\"lake\"]", "[\"image\"]"), 100, None), &profile, &[]).0.is_err(), "a denied name word");
+    }
+
+    #[test]
+    fn a_declared_profile_brings_its_own_fields_a_category_answer_and_a_name() {
+        let declaration = Declaration::parse(
+            "[[folders]]\nname = \"photos\"\n[[folders]]\nname = \"screenshots\"\n[describe]\ncategories = [\"document\", \"chat\"]\n\
+             [describe.profiles.screenshots]\nprompt = \"Say what this screen is, in {language}.\"\n\
+             fields = { app = \"word\", kind = \"category\", summary = \"text\" }\ndescription = \"{summary}\"\nname = \"{app} {kind}\"\n\
+             [describe.profiles.unknown]\nmodel = false\n",
+        )
+        .unwrap();
+        let tags = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<BTreeSet<String>>();
+        assert_eq!(category_of(&declaration, &tags(&["screenshots", "photos"])), "photos", "the first top folder in the declaration's order");
+        assert_eq!(category_of(&declaration, &tags(&[])), "unknown");
+        assert!(!resolve(&declaration.describe.profile("unknown"), "English").model, "a category kept from the paid model");
+        let screens = resolve(&declaration.describe.profile("screenshots"), "English");
+        assert_eq!(screens.prompt, "Say what this screen is, in English.");
+        let body = request(&screens, &declaration.describe.categories, &facts(""), None, true);
+        assert_eq!(body["response_format"]["json_schema"]["schema"]["properties"]["kind"]["enum"], json!(["document", "chat"]));
+        let answer = r#"{"app":"signal","kind":"chat","summary":"A chat about dinner plans."}"#;
+        let (checked, _) = check(&response(answer, 40, Some(5.0)), &screens, &declaration.describe.categories);
+        let checked = checked.unwrap();
+        assert_eq!(render(screens.name.as_deref().unwrap(), &checked), "signal chat");
+        assert_eq!(render(&screens.description, &checked), "A chat about dinner plans.");
+        assert!(check(&response(&answer.replace("\"chat\",", "\"letter\","), 40, None), &screens, &declaration.describe.categories).0.is_err(), "outside the closed list");
     }
 
     #[test]
     fn a_persons_description_is_never_replaced() {
-        let answer = Answer { caption: "A lake.".into(), setting: "lake".into(), subject: vec!["lake".into()], keywords: vec!["a".into(), "b".into(), "c".into()], medium: "photo".into(), people: 0 };
-        let ours = description_of(&answer);
-        assert_eq!(ours, "A lake.\nKeywords: a, b, c.");
+        let ours = "A lake.\nKeywords: a, b, c.";
         assert!(may_write(None, None));
         assert!(may_write(Some("  "), None));
         assert!(may_write(Some("Screenshot"), None), "a placeholder");
-        assert!(may_write(Some(&ours), Some(&hash(&ours))), "our own last text");
+        assert!(may_write(Some(ours), Some(&hash(ours))), "our own last text");
         assert!(!may_write(Some("Our holiday, day 3"), None), "a person's text");
-        assert!(!may_write(Some("Our holiday, day 3"), Some(&hash(&ours))), "changed by a person since");
+        assert!(!may_write(Some("Our holiday, day 3"), Some(&hash(ours))), "changed by a person since");
     }
 }
