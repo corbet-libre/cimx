@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn declared_folders_show_even_when_empty() {
         let layout = build(&declaration(), &Library::default());
-        assert_eq!(folder_names(&layout, &[]), ["screenshots", "photos", "wallpapers"]);
+        assert_eq!(folder_names(&layout, &[]), ["screenshots", "photos", "wallpapers", "ephemera"]);
         assert_eq!(folder_names(&layout, &["f:screenshots"]), ["laptop", "desktop"]);
         assert_eq!(folder_names(&layout, &["f:screenshots", "t:desktop"]), ["2025", "2026"]);
         assert_eq!(folder_names(&layout, &["f:screenshots", "t:desktop", "t:2026"]), ["01", "02"]);
@@ -678,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn seven_trees_with_shared_kinds_an_optional_last_level_and_an_empty_layer() {
+    fn the_owners_trees_with_shared_kinds_an_optional_last_level_and_an_empty_layer() {
         let declaration = Declaration::parse(
             r#"
 [kinds.theme]

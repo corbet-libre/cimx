@@ -91,7 +91,8 @@ How tags become the tree:
 
 - a picture without any top folder's tag that is in a placed album gets that album's place tags (a picture added to an
   album in the app);
-- otherwise the first matching `[[rules]]` entry gives it its first tags;
+- otherwise the first matching `[[rules]]` entry gives it its first tags, and failing that a category the free
+  `[[describe.classify]]` rules settle, when it is a top folder (`ephemera` for a camera-less `flyer`), becomes its tag;
 - in a top folder declared `complete = true`, a missing level's value is read from the picture itself where its kind
   says how (`derive = "year"`, `"month"`, or `"camera"` with a `cameras` table), level by level in order; a level it
   cannot read ends it, and `cimx hunt` lists the picture as `incomplete`.

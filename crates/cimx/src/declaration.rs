@@ -565,7 +565,7 @@ mod tests {
     #[test]
     fn the_example_reads_with_its_defaults() {
         let declaration = Declaration::parse(EXAMPLE).unwrap();
-        assert_eq!(declaration.folders.len(), 3);
+        assert_eq!(declaration.folders.len(), 4);
         assert_eq!(declaration.folders[0].delete, DeleteMode::Tag);
         assert_eq!(declaration.folders[0].duplicates, DuplicateMode::Refuse);
         assert_eq!(declaration.folders[1].delete, DeleteMode::Picture);
@@ -575,7 +575,7 @@ mod tests {
         assert_eq!(declaration.kind_of("2026"), Some("year"));
         assert_eq!(
             declaration.tags(),
-            ["screenshots", "photos", "wallpaper", "laptop", "desktop", "01", "02", "family", "travel", "2025", "2026"]
+            ["screenshots", "photos", "wallpaper", "ephemera", "laptop", "desktop", "01", "02", "concert", "wedding", "family", "travel", "2025", "2026"]
         );
     }
 
@@ -654,6 +654,13 @@ mod tests {
                 "  2025/  [year]",
                 "  2026/  [year]",
                 "wallpapers/  (tag wallpaper; gaps strict; delete picture; duplicates add)",
+                "ephemera/  (tag ephemera; gaps strict; delete picture; duplicates add)",
+                "  2025/  [year]",
+                "    concert/  [occasion]",
+                "    wedding/  [occasion]",
+                "  2026/  [year]",
+                "    concert/  [occasion]",
+                "    wedding/  [occasion]",
             ]
         );
     }

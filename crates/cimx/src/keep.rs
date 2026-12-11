@@ -2,7 +2,8 @@
 //!
 //! - A picture without any top folder's tag that is in a placed album gets that album's place tags (a stray picture
 //!   added to an album in the app).
-//! - Otherwise, the first declared rule that matches it gives it its first tags (camera pictures, screenshots by name).
+//! - Otherwise, the first declared rule that matches it gives it its first tags (camera pictures, screenshots by name);
+//!   failing that, a category the describing step's free classifying rules settle, when it is a top folder, is its tag.
 //! - In a top folder declared `complete`, a picture missing a level's value gets it where the kind says how to read it
 //!   from the picture itself (`derive`: its year, its month, its camera).
 //!
@@ -40,6 +41,11 @@ pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
                 None => {
                     if let Some(rule) = declaration.rules.iter().find(|rule| matches(rule, picture)) {
                         tags.extend(rule.tags.iter().cloned());
+                    } else if let Some(category) =
+                        crate::describe::category_of(declaration, &tags, &picture.asset.original_file_name, picture.camera.as_deref()).filter(|category| top.contains(&category.as_str()))
+                    {
+                        // A category the free classifying rules settle, when it is a top folder, is that folder's tag.
+                        tags.insert(category);
                     }
                 }
             }
@@ -191,6 +197,17 @@ camera = true
             folder: "screenshots".into(),
             missing: "device".into()
         }));
+    }
+
+    #[test]
+    fn a_camera_less_flyer_classified_ephemera_is_placed_under_its_year() {
+        let declaration = Declaration::parse(include_str!("../tests/example.toml")).unwrap();
+        let library = Library { pictures: [picture("flyer", "Flyer_spring_party.png", None, &[])].into_iter().collect(), ..Library::default() };
+        let plan = plan(&declaration, &library);
+        assert_eq!(tags_given(&plan, "flyer"), ["2026", "ephemera"], "the category's tag, and the year from the picture's date");
+        let after = build(&declaration, &plan.applied(&library));
+        assert_eq!(after.paths_of("flyer"), [vec!["f:ephemera".to_owned(), "t:2026".to_owned()]]);
+        assert!(after.findings.iter().any(|finding| matches!(finding, Finding::Incomplete { missing, .. } if missing == "occasion")), "the occasion is left to describing");
     }
 
     #[tokio::test]

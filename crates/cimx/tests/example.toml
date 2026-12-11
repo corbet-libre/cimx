@@ -6,12 +6,16 @@ tags = ["family", "travel"]
 
 [kinds.year]
 tags = ["2025", "2026"]
+derive = "year"
 
 [kinds.device]
 tags = ["laptop", "desktop"]
 
 [kinds.month]
 tags = ["01", "02"]
+
+[kinds.occasion]
+tags = ["concert", "wedding"]
 
 [[folders]]
 name = "screenshots"
@@ -28,3 +32,17 @@ gaps = "skip"
 [[folders]]
 name = "wallpapers"
 tag = "wallpaper"
+
+[[folders]]
+name = "ephemera"
+levels = ["year", "occasion"]
+complete = true
+
+# Free rules, after the owner's own tags: a camera-less file named like a flyer is ephemera.
+[[describe.classify]]
+category = "ephemera"
+name = "flyer"
+camera = false
+
+[describe.profiles.ephemera]
+name = [["occasion", "subject"], ["city", "setting"]]
