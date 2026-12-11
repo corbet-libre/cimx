@@ -243,6 +243,8 @@ camera = true
     const SOURCES: &str = r#"
 [kinds.device]
 tags = ["phone"]
+[kinds.app]
+tags = ["whatsapp"]
 [kinds.year]
 tags = ["2026"]
 derive = "year"
@@ -257,15 +259,17 @@ complete = true
 name = "screenshots"
 levels = ["device", "year", "month"]
 complete = true
-# A placeholder for the tree of received chat pictures, for this test only: its name and levels are not decided.
 [[folders]]
-name = "chats"
+name = "chat"
+levels = ["app", "year", "month"]
+complete = true
 [[rules]]
 tags = ["photos"]
 camera = true
 [[source_albums]]
 album = "WhatsApp"
-category = "chats"
+category = "chat"
+tags = ["whatsapp"]
 ours = false
 [[source_albums]]
 album = "Captured by Me"
@@ -309,7 +313,7 @@ album = "Recents"
             ..Library::default()
         };
         let plan = plan(&declaration, &library);
-        assert_eq!(tags_given(&plan, "chat"), ["chats"], "received, though it has camera data");
+        assert_eq!(tags_given(&plan, "chat"), ["03", "2026", "chat", "whatsapp"], "received, though it has camera data: chat/whatsapp/2026/03");
         assert_eq!(tags_given(&plan, "ours"), ["2026", "photos"], "ours, though it has none");
         assert_eq!(tags_given(&plan, "shot"), ["03", "2026", "phone", "screenshots"]);
         assert!(tags_given(&plan, "saved").is_empty(), "saved, not ours: left to the classifier, not to the camera rule");
