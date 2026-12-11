@@ -554,7 +554,7 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
         'endpoints: for endpoint in endpoints.order.iter().copied() {
             for strict in [true, false] {
                 let reservation = match endpoint {
-                    Endpoint::Workers if endpoints.workers.is_some() => match meter.reserve(&format!("{}-{}", asset.id, record.attempts), item.estimate)? {
+                    Endpoint::Workers if endpoints.workers.is_some() => match meter.reserve(&format!("{}-{}-{}", asset.id, record.attempts, Utc::now().timestamp_nanos_opt().unwrap_or_default()), item.estimate)? {
                         Some(reservation) => Some(reservation),
                         None => break 'endpoints,
                     },
