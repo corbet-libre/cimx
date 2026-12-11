@@ -561,7 +561,7 @@ pub async fn serve(
                     }
                     let answer = match (buffer.starts_with(b"POST /rename"), &renames, end) {
                         (true, Some(state), Some(end)) => rename_request(&client, state, &lock, &buffer[end..read]).await,
-                        (true, _, _) => (404, "{\"refused\":\"this helper does not rename\"}".to_owned()),
+                        (true, _, _) => refusal(404, "this helper does not rename"),
                         _ => (202, String::new()),
                     };
                     let reason = match answer.0 {
@@ -590,17 +590,24 @@ fn content_length(head: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
+/// A rename the helper refuses: logged with the reason, and the answer the asker gets.
+fn refusal(code: u16, reason: &str) -> (u16, String) {
+    log::warn!("rename refused: {reason}");
+    (code, serde_json::json!({ "refused": reason }).to_string())
+}
+
 /// A rename asked for over the socket: the preflight answered now, the rename run after it.
 async fn rename_request(client: &immich_api::Client, state: &std::path::Path, lock: &std::sync::Arc<tokio::sync::Mutex<()>>, body: &[u8]) -> (u16, String) {
-    let Ok(asked) = serde_json::from_slice::<serde_json::Value>(body) else { return (400, "{\"refused\":\"the body is no JSON\"}".to_owned()) };
+    let Ok(asked) = serde_json::from_slice::<serde_json::Value>(body) else { return refusal(400, "the body is no JSON") };
     let (Some(id), Some(name)) = (asked["id"].as_str().map(str::to_owned), asked["name"].as_str().map(str::to_owned)) else {
-        return (400, "{\"refused\":\"id and name are needed\"}".to_owned());
+        return refusal(400, "id and name are needed");
     };
+    let refused = |code: u16, reason: String| refusal(code, &format!("{id} to {name}: {reason}"));
     match tokio::time::timeout(std::time::Duration::from_secs(30), crate::rename::preflight(client, &id, &name)).await {
         Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(refusal))) => return (409, serde_json::json!({"refused": refusal.0}).to_string()),
-        Ok(Err(error)) => return (409, serde_json::json!({"refused": format!("the preflight failed: {error}")}).to_string()),
-        Err(_) => return (409, "{\"refused\":\"the preflight took too long\"}".to_owned()),
+        Ok(Ok(Err(refusal))) => return refused(409, refusal.0),
+        Ok(Err(error)) => return refused(409, format!("the preflight failed: {error}")),
+        Err(_) => return refused(409, "the preflight took too long".to_owned()),
     }
     let (client, state, lock) = (client.clone(), state.to_owned(), lock.clone());
     tokio::spawn(async move {
@@ -622,4 +629,18 @@ pub fn socket_from_systemd() -> Option<std::net::TcpListener> {
     use std::os::fd::FromRawFd;
     // SAFETY: systemd hands the first passed socket over as descriptor 3, open and owned by this process alone.
     Some(unsafe { std::net::TcpListener::from_raw_fd(3) })
+}
+
+#[cfg(test)]
+mod refusals {
+    #[tokio::test]
+    async fn a_refused_rename_leaves_a_log_line_with_the_reason() {
+        crate::logging::init();
+        let client = immich_api::Client::new("http://127.0.0.1:9", Some(immich_api::Credential::ApiKey("unused".into())), "cimx-tests").unwrap();
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let (code, body) = super::rename_request(&client, std::path::Path::new("unused"), &lock, b"not json").await;
+        assert_eq!(code, 400);
+        assert_eq!(body, r#"{"refused":"the body is no JSON"}"#);
+        assert!(crate::logging::captured::lines().iter().any(|line| line == "warn rename refused: the body is no JSON"), "{:?}", crate::logging::captured::lines());
+    }
 }

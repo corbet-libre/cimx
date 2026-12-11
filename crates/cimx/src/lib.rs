@@ -12,6 +12,7 @@ pub mod filenames;
 pub mod gallery;
 pub mod keep;
 pub mod layout;
+pub mod logging;
 pub mod meter;
 pub mod rename;
 pub mod retire;

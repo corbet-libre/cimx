@@ -578,7 +578,8 @@ Streams and exit codes:
 - Without a terminal, no command prompts. It fails with guidance instead.
 - `IMMICH_MOUNT_LOG` sets how much is logged: `error`, `warn`, `info` (the default), `debug` or `trace`. At `info`
   the daemon logs a folder that took longer than a second to open, with what took the time; at `debug`, every
-  folder.
+  folder. The tree's layout (`layout.file`, cimx) logs into the daemon's log at the same level. The `cimx` command
+  line has its own: `CIMX_LOG`, the same levels.
 
 ## The daemon's D-Bus interface
 

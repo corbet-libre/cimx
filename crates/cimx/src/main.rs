@@ -190,6 +190,7 @@ enum Command {
 }
 
 fn main() {
+    cimx::logging::init();
     let cli = Cli::parse();
     if let Err(error) = run(cli) {
         eprintln!("cimx: {error:#}");

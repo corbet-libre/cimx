@@ -37,12 +37,13 @@ pub fn err(message: &str) {
 
 /// The daemon's log: one line per message on stderr, which the user service sends to the journal.
 /// `IMMICH_MOUNT_LOG` sets the level (`error`, `warn`, `info`, `debug` or `trace`, default `info`). Libraries only
-/// get through with warnings and errors, so the journal is about the mount, not about HTTP.
+/// get through with warnings and errors, so the journal is about the mount, not about HTTP; the tree's layout
+/// (`cimx`, set by `layout.file`) is part of the mount.
 struct StderrLog;
 
 impl log::Log for StderrLog {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        let ours = metadata.target().starts_with("immich");
+        let ours = ["immich", "cimx"].iter().any(|prefix| metadata.target().starts_with(prefix));
         metadata.level() <= log::max_level() && (ours || metadata.level() <= log::Level::Warn)
     }
 

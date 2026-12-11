@@ -342,7 +342,9 @@ the helper logs a warning and goes on. The helper's state folder is its own: whe
 replaces the other's file.
 
 The server and an API key come from `--server` and `--key-file` (a file readable by its owner only), or
-`CIMX_SERVER` and `CIMX_KEY_FILE`; the declaration from `-d` or `CIMX_DECLARATION`. `--json` prints JSON. The key
+`CIMX_SERVER` and `CIMX_KEY_FILE`; the declaration from `-d` or `CIMX_DECLARATION`. `--json` prints JSON. `cimx` logs
+to stderr (a service's journal): passes, warnings and every refusal with its reason; `CIMX_LOG` sets the level
+(`error`, `warn`, `info`, the default, `debug` or `trace`). The key
 needs `tag.read`, `asset.read`, `album.read` and `user.read`, and `tag.create` for `apply --apply`.
 
 The drive shows the tree once `layout.file` points at the declaration
