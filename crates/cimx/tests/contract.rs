@@ -59,7 +59,7 @@ async fn declared_tags_are_created_once_and_tagged_pictures_land_in_their_folder
     client.tag_assets_with(&[id_of(&top)], std::slice::from_ref(&shallow)).await.unwrap();
 
     cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
-    let library = read_library(&client, false).await.unwrap();
+    let library = read_library(&client, cimx::declaration::Media::Image, false).await.unwrap();
     let layout = build(&declaration, &library);
     let folder = top_key(&declaration.folders[0]);
     assert_eq!(layout.paths_of(&deep), [vec![folder.clone(), tag_key(&device)]]);
@@ -152,7 +152,7 @@ async fn saving_into_folders_tags_refuses_or_adds_duplicates_and_makes_albums() 
     assert_eq!(drive.store(&[pics_key.clone(), part], &second, &format!("second-{run}.png"), modified).await, Ok(Stored::Placed));
 
     cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
-    let library = read_library(&client, false).await.unwrap();
+    let library = read_library(&client, cimx::declaration::Media::Image, false).await.unwrap();
     let layout = build(&declaration, &library);
     let id_named = |wanted: &str| library.pictures.iter().find(|(_, picture)| picture.asset.original_file_name == wanted).map(|(id, _)| id.clone()).unwrap();
     let first_id = id_named(&name);
@@ -203,7 +203,7 @@ async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
         names.iter().map(|name| library.pictures.iter().find(|(_, picture)| picture.asset.original_file_name == *name).map(|(id, _)| id.clone()).unwrap_or_default()).collect()
     };
     cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
-    let library = read_library(&client, false).await.unwrap();
+    let library = read_library(&client, cimx::declaration::Media::Image, false).await.unwrap();
     let [first, second, third]: [String; 3] = ids(&library).try_into().unwrap();
 
     // The drive acts on the layout it shows: read it whole first (a visit waits only a moment for a read).
@@ -215,7 +215,7 @@ async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
     // A move within `shots` swaps the device.
     drive.move_file(&at_one, &first, &at_two).await.unwrap();
     cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
-    let library = read_library(&client, false).await.unwrap();
+    let library = read_library(&client, cimx::declaration::Media::Image, false).await.unwrap();
     let layout = build(&declaration, &library);
     assert!(!library.pictures.contains_key(&third), "trashed");
     assert_eq!(layout.paths_of(&second), std::slice::from_ref(&pics_only));
@@ -225,7 +225,7 @@ async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
     drive.move_folder(&at_two, std::slice::from_ref(&shots_key), &three).await.unwrap();
     let renamed = declaration.renamed(&two, &three);
     cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
-    let library = read_library(&client, false).await.unwrap();
+    let library = read_library(&client, cimx::declaration::Media::Image, false).await.unwrap();
     assert!(library.tags.iter().any(|(_, value)| *value == three));
     assert_eq!(build(&renamed, &library).paths_of(&first), [vec![shots_key.clone(), tag_key(&three)]]);
 
@@ -234,7 +234,7 @@ async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
     assert!(drive.read_now().await);
     drive.remove_folder(&[shots_key.clone(), tag_key(&three)]).await.unwrap();
     cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
-    let library = read_library(&client, false).await.unwrap();
+    let library = read_library(&client, cimx::declaration::Media::Image, false).await.unwrap();
     assert!(!library.pictures.contains_key(&first));
 
     for tag in client.tags().await.unwrap().into_iter().filter(|tag| [&shots, &pics, &one, &three].contains(&&tag.value)) {
@@ -261,7 +261,7 @@ async fn a_stack_is_a_folder_that_takes_pictures_in_lets_them_out_and_goes_as_an
         names.push(name);
     }
     cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
-    let library = read_library(&client, false).await.unwrap();
+    let library = read_library(&client, cimx::declaration::Media::Image, false).await.unwrap();
     let id_of = |name: &str| library.pictures.iter().find(|(_, picture)| picture.asset.original_file_name == name).map(|(id, _)| id.clone()).unwrap();
     let [lead, second, third, fourth]: [String; 4] = names.iter().map(|name| id_of(name)).collect::<Vec<_>>().try_into().unwrap();
     client.create_stack(&[lead.clone(), second.clone(), third.clone()]).await.unwrap();
@@ -278,7 +278,7 @@ async fn a_stack_is_a_folder_that_takes_pictures_in_lets_them_out_and_goes_as_an
 
     // Moved in: it joins as the last member, the lead stays.
     drive.move_file(&folder, &fourth, &inside).await.unwrap();
-    let library = read_library(&client, false).await.unwrap();
+    let library = read_library(&client, cimx::declaration::Media::Image, false).await.unwrap();
     let stack = stack_of(&library, &fourth).expect("the fourth is stacked");
     assert_eq!((stack.lead.as_str(), stack.members.len()), (lead.as_str(), 4));
 
@@ -287,7 +287,7 @@ async fn a_stack_is_a_folder_that_takes_pictures_in_lets_them_out_and_goes_as_an
     let inside = [folder.clone(), vec![format!("s:{}", stack.id)]].concat();
     drive.move_file(&inside, &third, &folder).await.unwrap();
     drive.move_file(&inside, &lead, &folder).await.unwrap();
-    let library = read_library(&client, false).await.unwrap();
+    let library = read_library(&client, cimx::declaration::Media::Image, false).await.unwrap();
     assert!(stack_of(&library, &third).is_none() && stack_of(&library, &lead).is_none());
     let stack = stack_of(&library, &second).expect("two are left");
     assert_eq!(stack.members.len(), 2);
@@ -298,7 +298,7 @@ async fn a_stack_is_a_folder_that_takes_pictures_in_lets_them_out_and_goes_as_an
     let inside = [folder.clone(), vec![format!("s:{}", stack.id)]].concat();
     drive.remove(&inside, &fourth).await.unwrap();
     drive.remove_folder(&inside).await.unwrap();
-    let library = read_library(&client, false).await.unwrap();
+    let library = read_library(&client, cimx::declaration::Media::Image, false).await.unwrap();
     assert!(!library.pictures.contains_key(&fourth), "trashed");
     assert!(library.pictures.contains_key(&second) && stack_of(&library, &second).is_none());
     assert_eq!(build(&declaration, &library).paths_of(&second), std::slice::from_ref(&folder));
@@ -341,10 +341,10 @@ async fn the_keeper_tags_by_rules_fills_complete_folders_and_places_strays_and_i
         .await
         .unwrap();
 
-    let done = cimx::keep::pass(&client, &declaration, true).await.unwrap();
+    let done = cimx::keep::pass(&client, &declaration, true, None).await.unwrap();
     assert!(done.pictures_tagged >= 2, "{done:?}");
     cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
-    let library = read_library(&client, false).await.unwrap();
+    let library = read_library(&client, cimx::declaration::Media::Image, false).await.unwrap();
     let tags_of = |id: &str| library.pictures.get(id).map(|picture| picture.tags.clone()).unwrap_or_default();
     assert!(["2025", "02", shots.as_str()].iter().all(|tag| tags_of(&shot).contains(*tag)), "{:?}", tags_of(&shot));
     assert!(tags_of(&stray).contains(&pics), "the stray takes the album's place");
@@ -454,7 +454,7 @@ async fn the_keepers_helper_describes_waiting_pictures_after_its_pass_and_never_
     let describer = std::sync::Arc::new(cimx::keep::Describer { state: state.clone(), endpoints });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(30), Some(describer), None, false));
+    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), vec![declaration], std::time::Duration::from_secs(30), Some(describer), None, false));
     let wake = || async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -625,7 +625,7 @@ async fn a_rename_carries_everything_over_and_resumes_after_a_stop_at_any_step()
 
 /// The pictures not in the trash whose file name is `name`.
 async fn named(client: &Client, name: &str) -> Vec<String> {
-    read_library(client, false).await.unwrap().pictures.iter().filter(|(_, picture)| picture.asset.original_file_name == name).map(|(id, _)| id.clone()).collect()
+    read_library(client, cimx::declaration::Media::Image, false).await.unwrap().pictures.iter().filter(|(_, picture)| picture.asset.original_file_name == name).map(|(id, _)| id.clone()).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -748,7 +748,7 @@ async fn a_rename_is_refused_where_other_accounts_may_hold_marks_and_the_drive_r
     std::fs::create_dir_all(&helper_state).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(60), None, Some(helper_state.clone()), false));
+    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), vec![declaration], std::time::Duration::from_secs(60), None, Some(helper_state.clone()), false));
     let with = cimx::drive::extension(&file, client.clone(), &drive_state, Some(format!("http://{address}"))).unwrap();
     assert!(matches!(with.rename_file(&[], &picture, "another type.jpg").await, Err(StoreError::Refused(reason)) if reason.contains("file type")));
     with.rename_file(&[], &picture, &name).await.unwrap();
@@ -796,7 +796,7 @@ async fn the_helper_gives_machine_named_files_their_composed_names_and_never_ren
     let describer = std::sync::Arc::new(cimx::keep::Describer { state: state.clone(), endpoints });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(60), Some(describer), Some(state.clone()), false));
+    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), vec![declaration], std::time::Duration::from_secs(60), Some(describer), Some(state.clone()), false));
     let wake = || async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -887,7 +887,7 @@ async fn themes_are_proposed_from_the_described_words_and_only_declared_values_a
     settle(&client).await;
     let state = std::env::temp_dir().join(format!("cimx-contract-themes-{run}"));
     let proposed = Declaration::parse(&format!("[kinds.theme]\ntags = []\n[[folders]]\nname = \"{top}\"\nlevels = [\"theme\"]\ngaps = \"skip\"\n[[themes]]\nfolder = \"{top}\"\nkind = \"theme\"\n")).unwrap();
-    let library = read_library(&client, false).await.unwrap();
+    let library = read_library(&client, cimx::declaration::Media::Image, false).await.unwrap();
     let proposal = cimx::themes::make(&client, &proposed, &library, &state, &proposed.themes[0]).await.unwrap();
     assert_eq!(proposal.described, 3);
     assert_eq!(proposal.values.iter().map(|value| (value.value.as_str(), value.pictures)).collect::<Vec<_>>(), [(theme.as_str(), 2)]);

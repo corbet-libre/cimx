@@ -1,4 +1,5 @@
-//! The keeper: tags the library so the tree can place it. It only adds tags, never removes one and never deletes.
+//! The keeper: tags the library so the tree can place it. It adds tags, and takes off only a catch-all value (below);
+//! it never deletes a picture.
 //!
 //! - A picture without any top folder's tag that is in a declared source album (a phone's system album) gets what that
 //!   album signals: a category and level values (the phone's camera roll: photos; its screenshots: screenshots and the
@@ -7,30 +8,52 @@
 //! - Otherwise, a picture in a placed album gets that album's place tags (a stray picture added to an album in the app).
 //! - Otherwise, the first declared rule that matches it gives it its first tags (camera pictures, screenshots by name);
 //!   failing that, a category the describing step's free classifying rules settle, when it is a top folder, is its tag.
+//! - A rule declared `soft` is the last word only when the classifier is not sure: with a classifier at work, the
+//!   picture waits for its answer (the classifier's category wins when it is sure, else the rule applies).
+//! - A source album declared `fallback` says something only when nothing else does: no rule, no classifier answer (a
+//!   picture still waiting for the classifier is not given its fallback yet).
 //! - In a top folder declared `complete`, a picture missing a level's value gets it where the kind says how to read it
-//!   from the picture itself (`derive`: its year, its month, its camera).
+//!   from the picture itself (`derive`: its year, its month, its camera), else the kind's catch-all, so no level holds a
+//!   picture back. A catch-all is not sticky: when a specific value of the level is there, the keeper takes the catch-all
+//!   off, the one tag it ever removes.
 //!
 //! Albums made in the app need nothing: the tree places an album by its pictures. What the keeper cannot fix the
 //! hunt lists.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Datelike;
 
+use crate::classify::Verdict;
 use crate::declaration::{Declaration, Derive, Rule};
 use crate::layout::{build, place_of, Picture, Library, Plan};
 
-/// The tags the keeper adds, as a plan (tags only).
-/// Whether a picture was received rather than made by us: it is in a source album declared `ours = false`.
+/// Whether a rule that says a picture is our own matches it (by name or by camera data).
+fn is_ours_by_rule(declaration: &Declaration, picture: &Picture) -> bool {
+    declaration.rules.iter().any(|rule| rule.ours && matches(rule, picture))
+        || crate::describe::classify_rule(declaration, &picture.asset.original_file_name, picture.camera.as_deref()).is_some_and(|rule| rule.ours)
+}
+
+/// Whether a picture was received rather than made by us: it is in a source album declared `ours = false`, and no rule
+/// declared `ours` matches it (a file named like our own camera's is ours, whatever album an app saved it into).
 pub fn received(declaration: &Declaration, library: &Library, id: &str) -> bool {
     declaration
         .source_albums
         .iter()
         .filter(|source| source.ours == Some(false))
         .any(|source| library.albums.iter().any(|album| crate::case::same(&album.name, &source.album) && album.asset_ids.iter().any(|asset| asset == id)))
+        && !library.pictures.get(id).is_some_and(|picture| is_ours_by_rule(declaration, picture))
 }
 
+/// The tags the keeper adds and the catch-alls it takes off, as a plan, with nothing waiting for the classifier.
 pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
+    plan_with(declaration, library, &BTreeMap::new(), false)
+}
+
+/// The plan, given the classifier's kept verdicts. With `waiting`, a picture the classifier has not answered yet is left
+/// for it (its soft rule and its fallback album come into play only once it has answered, unsure); without, the
+/// classifier is taken to be absent, and the soft rules and the fallbacks place what is left.
+pub fn plan_with(declaration: &Declaration, library: &Library, verdicts: &BTreeMap<String, Verdict>, waiting: bool) -> Plan {
     let layout = build(declaration, library);
     let top: Vec<&str> = declaration.folders.iter().map(|folder| folder.tag()).collect();
     // Each placed album's place tags, by album id: the folder its subfolder is listed in.
@@ -41,15 +64,17 @@ pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
         }
     }
     album_places.sort();
+    let question = declaration.describe.classifier.as_ref().map(|classifier| crate::describe::hash(&crate::classify::question(classifier).to_string()));
+    let in_source = |source: &crate::declaration::SourceAlbum, id: &String| {
+        library.albums.iter().any(|album| crate::case::same(&album.name, &source.album) && album.asset_ids.contains(id))
+    };
     let mut plan = Plan::default();
     for (id, picture) in &library.pictures {
         let mut tags = picture.tags.clone();
         if !tags.iter().any(|tag| top.contains(&tag.as_str())) {
-            // Where it came from first: the first declared source album it is in that says anything.
-            let source = declaration.source_albums.iter().find(|source| {
-                (source.category.is_some() || source.ours == Some(false))
-                    && library.albums.iter().any(|album| crate::case::same(&album.name, &source.album) && album.asset_ids.contains(id))
-            });
+            // Where it came from first: the first declared source album it is in that says anything (a fallback says
+            // something only at the end).
+            let source = declaration.source_albums.iter().find(|source| !source.fallback && (source.category.is_some() || source.ours == Some(false)) && in_source(source, id));
             let in_album = library.albums.iter().filter(|album| album.asset_ids.contains(id)).find_map(|album| {
                 album_places.iter().find(|(album_id, _)| *album_id == album.id).map(|(_, tags)| tags.clone())
             });
@@ -61,13 +86,34 @@ pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
                 }
                 (None, Some(place)) => tags.extend(place),
                 (None, None) => {
-                    if let Some(rule) = declaration.rules.iter().find(|rule| matches(rule, picture)) {
-                        tags.extend(rule.tags.iter().cloned());
-                    } else if let Some(category) =
-                        crate::describe::category_of(declaration, &tags, &picture.asset.original_file_name, picture.camera.as_deref()).filter(|category| top.contains(&category.as_str()))
-                    {
-                        // A category the free classifying rules settle, when it is a top folder, is that folder's tag.
-                        tags.insert(category);
+                    // The classifier's answer, when it is sure and the category may take this picture.
+                    let verdict = verdicts.get(id).filter(|verdict| Some(&verdict.question) == question.as_ref());
+                    let settled = verdict
+                        .and_then(|verdict| crate::classify::settles(verdict, declaration, received(declaration, library, id)))
+                        .filter(|category| top.contains(&category.as_str()));
+                    let waits = waiting && question.is_some() && verdict.is_none();
+                    // The free rules: the first keeper rule that matches, else the first classifying rule (when its
+                    // category is a top folder).
+                    let free: Option<(Vec<String>, bool)> = match declaration.rules.iter().find(|rule| matches(rule, picture)) {
+                        Some(rule) => Some((rule.tags.clone(), rule.soft)),
+                        None => crate::describe::classify_rule(declaration, &picture.asset.original_file_name, picture.camera.as_deref())
+                            .filter(|rule| top.contains(&rule.category.as_str()))
+                            .map(|rule| (vec![rule.category.clone()], rule.soft)),
+                    };
+                    match (free, settled) {
+                        (Some((rule_tags, false)), _) => tags.extend(rule_tags),
+                        (_, Some(category)) => {
+                            tags.insert(category);
+                        }
+                        (Some(_), None) if waits => {}
+                        (Some((rule_tags, true)), None) => tags.extend(rule_tags),
+                        (None, None) if waits => {}
+                        (None, None) => {
+                            if let Some(source) = declaration.source_albums.iter().find(|source| source.fallback && in_source(source, id)) {
+                                tags.extend(source.category.iter().cloned());
+                                tags.extend(source.tags.iter().cloned());
+                            }
+                        }
                     }
                 }
             }
@@ -77,8 +123,8 @@ pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
         let said: Vec<String> = declaration
             .source_albums
             .iter()
-            .filter(|source| source.category.as_ref().is_some_and(|category| tags.contains(category)))
-            .filter(|source| library.albums.iter().any(|album| crate::case::same(&album.name, &source.album) && album.asset_ids.contains(id)))
+            .filter(|source| !source.fallback && source.category.as_ref().is_some_and(|category| tags.contains(category)))
+            .filter(|source| in_source(source, id))
             .flat_map(|source| source.tags.iter().cloned())
             .collect();
         tags.extend(said);
@@ -86,23 +132,35 @@ pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
         for tag in tags.difference(&picture.tags) {
             plan.tag.entry(tag.clone()).or_default().insert(id.clone());
         }
+        // The one tag the keeper takes off: a catch-all whose level now has a specific value.
+        for tag in picture.tags.difference(&tags) {
+            plan.untag.entry(tag.clone()).or_default().insert(id.clone());
+        }
     }
     plan
 }
 
 fn matches(rule: &Rule, picture: &Picture) -> bool {
+    let name = picture.asset.original_file_name.to_lowercase();
     let camera = rule.camera.is_none_or(|wanted| wanted == picture.camera.is_some());
-    let name = rule.name.as_deref().is_none_or(|part| picture.asset.original_file_name.to_lowercase().contains(&part.to_lowercase()));
-    camera && name
+    let prefix = rule.prefix.as_deref().is_none_or(|prefix| name.starts_with(&prefix.to_lowercase()));
+    let contains = rule.name.as_deref().is_none_or(|part| name.contains(&part.to_lowercase()));
+    camera && prefix && contains
 }
 
-/// Fill the levels of `complete` top folders the picture is in from what the picture says of itself, in order.
+/// Fill the levels of `complete` top folders the picture is in from what the picture says of itself, in order, and the
+/// rest with the kind's catch-all; take a catch-all off where a specific value of the level is there.
 fn complete(declaration: &Declaration, picture: &Picture, tags: &mut BTreeSet<String>) {
     let folders: Vec<_> = declaration.folders.iter().filter(|folder| folder.complete && tags.contains(folder.tag())).collect();
     for folder in folders {
         for kind_name in &folder.levels {
             let kind = &declaration.kinds[kind_name];
-            if kind.tags.iter().any(|value| tags.contains(value)) {
+            let catchall = kind.catchall.as_deref();
+            if kind.tags.iter().any(|value| tags.contains(value) && Some(value.as_str()) != catchall) {
+                // A specific value is there: a catch-all must not stay beside it.
+                if let Some(catchall) = catchall {
+                    tags.remove(catchall);
+                }
                 continue;
             }
             let taken = picture.asset.local_capture_time;
@@ -115,11 +173,23 @@ fn complete(declaration: &Declaration, picture: &Picture, tags: &mut BTreeSet<St
                 }),
                 None => None,
             };
+            // A value the picture can now be read as replaces the catch-all it was given while it could not.
+            if let Some(value) = value.filter(|value| kind.tags.contains(value) && Some(value.as_str()) != catchall) {
+                tags.insert(value);
+                if let Some(catchall) = catchall {
+                    tags.remove(catchall);
+                }
+                continue;
+            }
+            if catchall.is_some_and(|catchall| tags.contains(catchall)) {
+                continue;
+            }
             // Levels are filled in order: in a strict tree one it cannot read ends it, so no picture is left with a
-            // skipped level; in a skip tree it is passed over (photos: no theme, but its year).
-            match value.filter(|value| kind.tags.contains(value)) {
-                Some(value) => {
-                    tags.insert(value);
+            // skipped level; in a skip tree it is passed over (photos: no theme, but its year). A level with a
+            // catch-all never skips: that is what the catch-all is for.
+            match catchall {
+                Some(catchall) => {
+                    tags.insert(catchall.to_owned());
                 }
                 None if folder.gaps == crate::declaration::GapMode::Skip => {}
                 None => break,
@@ -345,6 +415,242 @@ album = "Recents"
         assert_eq!(after.paths_of("shot"), [vec!["f:screenshots".to_owned(), "t:phone".to_owned(), "t:2026".to_owned(), "t:03".to_owned()]]);
     }
 
+    /// The picture rules of the case study: a fallback album, rules declared `ours` and `soft`, catch-alls, a classifier.
+    const RULES: &str = r#"
+[kinds.theme]
+tags = ["records", "things", "other"]
+catchall = "other"
+[kinds.year]
+tags = ["2025", "2026"]
+derive = "year"
+[kinds.occasion]
+tags = ["jobs", "various"]
+catchall = "various"
+[kinds.device]
+tags = ["iphone", "unknown"]
+derive = "camera"
+cameras = { iphone = ["iPhone"] }
+catchall = "unknown"
+[kinds.field]
+tags = ["general"]
+catchall = "general"
+
+[[folders]]
+name = "photos"
+levels = ["theme", "year"]
+gaps = "skip"
+complete = true
+ours_only = true
+[[folders]]
+name = "ephemera"
+levels = ["year", "occasion"]
+complete = true
+[[folders]]
+name = "screenshots"
+levels = ["device", "year"]
+complete = true
+[[folders]]
+name = "inspirations"
+levels = ["field", "year"]
+complete = true
+
+[[source_albums]]
+album = "Recently Saved"
+category = "inspirations"
+ours = false
+fallback = true
+[[source_albums]]
+album = "Captured by Me"
+category = "photos"
+
+[[rules]]
+tags = ["screenshots", "iphone"]
+prefix = "img_"
+name = ".png"
+
+[[describe.classify]]
+category = "photos"
+prefix = "camphoto_"
+ours = true
+soft = true
+[[describe.classify]]
+category = "photos"
+camera = true
+ours = true
+soft = true
+
+[describe.classifier]
+threshold = 0.5
+[describe.classifier.categories]
+photos = "a photo taken with a camera"
+ephemera = "a printed notice"
+inspirations = "a picture kept as a reference"
+"#;
+
+    fn verdict(declaration: &Declaration, category: &str, probability: f64) -> Verdict {
+        let classifier = declaration.describe.classifier.as_ref().unwrap();
+        Verdict {
+            category: category.to_owned(),
+            probability,
+            probabilities: [(category.to_owned(), probability)].into_iter().collect(),
+            settled: probability >= classifier.threshold,
+            question: crate::describe::hash(&crate::classify::question(classifier).to_string()),
+            neurons: 2.6,
+        }
+    }
+
+    fn saved(ids: &[&str]) -> Vec<AlbumInfo> {
+        vec![system_album("Recently Saved", ids)]
+    }
+
+    fn after(declaration: &Declaration, library: &Library, plan: &Plan) -> Library {
+        let _ = declaration;
+        plan.applied(library)
+    }
+
+    #[test]
+    fn a_fallback_album_places_what_nothing_else_does_but_only_once_the_classifier_has_answered() {
+        let declaration = Declaration::parse(RULES).unwrap();
+        let library = Library {
+            pictures: [
+                picture("plain", "IMG_9.JPG", None, &[]),
+                picture("sure", "IMG_10.JPG", None, &[]),
+                picture("unsure", "IMG_11.JPG", None, &[]),
+                picture("mine", "IMG_12.JPG", None, &[]),
+            ]
+            .into_iter()
+            .collect(),
+            albums: saved(&["plain", "sure", "unsure", "mine"]),
+            ..Library::default()
+        };
+        let verdicts: BTreeMap<String, Verdict> = [
+            ("sure".to_owned(), verdict(&declaration, "ephemera", 0.9)),
+            ("unsure".to_owned(), verdict(&declaration, "ephemera", 0.3)),
+            // A received picture never takes a folder of our own pictures only: the classifier's answer settles nothing.
+            ("mine".to_owned(), verdict(&declaration, "photos", 0.95)),
+        ]
+        .into_iter()
+        .collect();
+        let waiting = plan_with(&declaration, &library, &verdicts, true);
+        assert!(tags_given(&waiting, "plain").is_empty(), "the classifier was not asked yet: it waits, the fallback is not used");
+        assert!(tags_given(&waiting, "sure").contains(&"ephemera".to_owned()), "the classifier is sure: its category");
+        assert!(!tags_given(&waiting, "sure").contains(&"inspirations".to_owned()));
+        assert!(tags_given(&waiting, "unsure").contains(&"inspirations".to_owned()), "answered and unsure: the fallback album's category");
+        assert!(tags_given(&waiting, "mine").contains(&"inspirations".to_owned()), "received, so never in photos: the fallback");
+        let alone = plan_with(&declaration, &library, &BTreeMap::new(), false);
+        assert!(tags_given(&alone, "plain").contains(&"inspirations".to_owned()), "no classifier at work: the fallback places it at once");
+        let after = build(&declaration, &after(&declaration, &library, &alone));
+        assert!(after.findings.iter().all(|finding| !matches!(finding, Finding::Untagged { .. } | Finding::Gap { .. } | Finding::Incomplete { .. })), "{:?}", after.findings);
+    }
+
+    #[test]
+    fn a_rule_declared_ours_frees_a_saved_picture_and_a_sure_classifier_overrules_a_soft_rule() {
+        let declaration = Declaration::parse(RULES).unwrap();
+        let library = Library {
+            pictures: [
+                picture("fresh", "camphoto_1.jpg", None, &[]),
+                picture("photo", "camphoto_2.jpg", None, &[]),
+                picture("flyer", "camphoto_3.jpg", None, &[]),
+                picture("doubt", "camphoto_4.jpg", None, &[]),
+                picture("lens", "IMG_5.JPG", Some("Apple iPhone 15"), &[]),
+            ]
+            .into_iter()
+            .collect(),
+            albums: saved(&["fresh", "photo", "flyer", "doubt", "lens"]),
+            ..Library::default()
+        };
+        assert!(!received(&declaration, &library, "fresh"), "a camphoto_ file in an app's album is ours: the rule says so");
+        assert!(!received(&declaration, &library, "lens"), "so is a file with camera data");
+        let verdicts: BTreeMap<String, Verdict> = [
+            ("photo".to_owned(), verdict(&declaration, "photos", 0.8)),
+            ("flyer".to_owned(), verdict(&declaration, "ephemera", 0.9)),
+            ("doubt".to_owned(), verdict(&declaration, "ephemera", 0.4)),
+        ]
+        .into_iter()
+        .collect();
+        let plan = plan_with(&declaration, &library, &verdicts, true);
+        assert!(tags_given(&plan, "fresh").is_empty(), "a soft rule waits for the classifier's answer");
+        assert_eq!(tags_given(&plan, "photo"), ["2026", "other", "photos"], "the classifier agrees: photos, its year, the theme's catch-all");
+        assert_eq!(tags_given(&plan, "flyer"), ["2026", "ephemera", "various"], "the classifier is sure it is a notice: it overrules the rule");
+        assert_eq!(tags_given(&plan, "doubt"), ["2026", "other", "photos"], "the classifier is unsure: the soft rule stands");
+        let alone = plan_with(&declaration, &library, &BTreeMap::new(), false);
+        assert_eq!(tags_given(&alone, "fresh"), ["2026", "other", "photos"], "no classifier at work: the rule applies at once");
+        assert_eq!(tags_given(&alone, "lens"), ["2026", "other", "photos"], "own camera data");
+        // The hard rule: an iPhone screenshot by its name, with the phone as its device and the catch-alls of nothing.
+        let shots = Library { pictures: [picture("shot", "IMG_0003.PNG", None, &[])].into_iter().collect(), albums: saved(&["shot"]), ..Library::default() };
+        assert_eq!(tags_given(&plan_with(&declaration, &shots, &BTreeMap::new(), true), "shot"), ["2026", "iphone", "screenshots"], "a hard rule never waits");
+    }
+
+    #[test]
+    fn a_catchall_is_applied_last_taken_off_when_a_specific_value_arrives_and_never_sticks() {
+        let declaration = Declaration::parse(RULES).unwrap();
+        // A photo no theme described yet: the catch-all and its year.
+        let mut library = Library { pictures: [picture("p", "a.jpg", None, &["photos"])].into_iter().collect(), ..Library::default() };
+        let first = plan(&declaration, &library);
+        assert_eq!(tags_given(&first, "p"), ["2026", "other"]);
+        assert!(first.untag.is_empty());
+        library = first.applied(&library);
+        assert_eq!(plan(&declaration, &library), Plan::default(), "nothing more to do: the pass is idempotent");
+        // The describing step gives the specific theme: the catch-all goes, and the picture shows once.
+        library.pictures.get_mut("p").unwrap().tags.insert("records".to_owned());
+        let second = plan(&declaration, &library);
+        assert_eq!(second.untag, [("other".to_owned(), ["p".to_owned()].into_iter().collect())].into_iter().collect::<BTreeMap<_, BTreeSet<_>>>());
+        assert!(second.tag.is_empty());
+        let layout = build(&declaration, &second.applied(&library));
+        assert_eq!(layout.paths_of("p"), [vec!["f:photos".to_owned(), "t:records".to_owned(), "t:2026".to_owned()]], "shown under records only, not under other too");
+        // A level readable later replaces what it was given while it could not be read (the camera appears).
+        let mut shot = picture("s", "x.png", None, &["screenshots"]);
+        let early = plan(&declaration, &Library { pictures: [shot.clone()].into_iter().collect(), ..Library::default() });
+        assert_eq!(tags_given(&early, "s"), ["2026", "unknown"]);
+        shot.1.tags.extend(["unknown".to_owned(), "2026".to_owned()]);
+        shot.1.camera = Some("Apple iPhone 15".to_owned());
+        let later = plan(&declaration, &Library { pictures: [shot].into_iter().collect(), ..Library::default() });
+        assert_eq!(tags_given(&later, "s"), ["iphone"]);
+        assert!(later.untag.contains_key("unknown"));
+        // A folder with no value to read at any level is complete at once.
+        let art = Library { pictures: [picture("i", "b.jpg", None, &["inspirations"])].into_iter().collect(), ..Library::default() };
+        assert_eq!(tags_given(&plan(&declaration, &art), "i"), ["2026", "general"]);
+    }
+
+    #[test]
+    fn the_keeper_applies_a_sure_verdict_and_counts_what_no_folder_shows() {
+        let declaration = Declaration::parse(RULES).unwrap();
+        let library = Library { pictures: [picture("n", "notes.png", None, &[])].into_iter().collect(), ..Library::default() };
+        let verdicts: BTreeMap<String, Verdict> = [("n".to_owned(), verdict(&declaration, "ephemera", 0.7))].into_iter().collect();
+        let plan = plan_with(&declaration, &library, &verdicts, true);
+        assert_eq!(tags_given(&plan, "n"), ["2026", "ephemera", "various"]);
+        assert_eq!(unplaced_in(&build(&declaration, &library), &library), 1);
+        let placed = plan.applied(&library);
+        assert_eq!(unplaced_in(&build(&declaration, &placed), &placed), 0);
+        // A verdict of another question does not count: the declaration changed since it was given.
+        let mut stale = verdicts;
+        stale.get_mut("n").unwrap().question = "another question".into();
+        assert!(tags_given(&plan_with(&declaration, &library, &stale, true), "n").is_empty(), "the picture waits for the new question's answer");
+    }
+
+    #[tokio::test]
+    async fn one_helper_keeps_both_trees_with_one_state_and_one_ledger() {
+        crate::logging::init();
+        log::set_max_level(log::LevelFilter::Info);
+        let (server, _) = crate::gallery::tests::fake_gallery().await;
+        let base = std::env::temp_dir().join(format!("cimx-keep-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let images = Declaration::parse("[[folders]]\nname = \"photoshelf\"\n").unwrap();
+        let videos = Declaration::parse("media = \"video\"\n[[folders]]\nname = \"clipshelf\"\n").unwrap();
+        let endpoints = crate::describe::Endpoints { order: Vec::new(), local: None, workers: None };
+        let describer = std::sync::Arc::new(Describer { state: base.clone(), endpoints });
+        let client = immich_api::Client::new(&server, None, "cimx-tests").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let helper = tokio::spawn(serve(listener, client, vec![images, videos], std::time::Duration::from_millis(300), Some(describer), None, false));
+        tokio::time::timeout(std::time::Duration::from_secs(60), helper).await.expect("it ends once idle").unwrap();
+        let lines = crate::logging::captured::lines();
+        let pass = |folder: &str| lines.iter().any(|line| line.starts_with("info keeper pass: ") && line.contains(&format!("\"{folder}\":")));
+        assert!(pass("photoshelf") && pass("clipshelf"), "one pass for each tree: {lines:?}");
+        let text = std::fs::read_to_string(base.join("cimx.prom")).expect("one state file for the one ledger");
+        assert!(text.contains("cimx_describe_units_ceiling 2000"), "{text}");
+    }
+
     #[tokio::test]
     async fn the_helper_answers_each_request_at_once_and_ends_when_idle() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -352,7 +658,7 @@ album = "Recents"
         let address = listener.local_addr().unwrap();
         // Nothing answers on port 9: the passes (the case guard among them) fail at once, which the helper logs and survives.
         let client = immich_api::Client::new("http://127.0.0.1:9", None, "cimx-tests").unwrap();
-        let helper = tokio::spawn(serve(listener, client, Declaration::parse(DECLARATION).unwrap(), std::time::Duration::from_millis(300), None, None, true));
+        let helper = tokio::spawn(serve(listener, client, vec![Declaration::parse(DECLARATION).unwrap()], std::time::Duration::from_millis(300), None, None, true));
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         stream.write_all(b"POST / HTTP/1.1\r\nHost: keeper\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
         let mut answer = String::new();
@@ -385,7 +691,7 @@ album = "Recents"
             .with_retry_policy(immich_api::RetryPolicy { max_retries: 0, ..immich_api::RetryPolicy::default() });
         let endpoints = crate::describe::Endpoints { order: Vec::new(), local: None, workers: None };
         let describer = std::sync::Arc::new(Describer { state: describing.clone(), endpoints });
-        let helper = tokio::spawn(serve(listener, client, Declaration::parse(DECLARATION).unwrap(), std::time::Duration::from_millis(300), Some(describer), Some(renames), false));
+        let helper = tokio::spawn(serve(listener, client, vec![Declaration::parse(DECLARATION).unwrap()], std::time::Duration::from_millis(300), Some(describer), Some(renames), false));
         tokio::time::timeout(std::time::Duration::from_secs(60), helper).await.expect("it ends once idle").unwrap();
         let text = std::fs::read_to_string(describing.join("cimx.prom")).expect("the pass wrote its state");
         for sample in ["cimx_describe_units_used 42", "cimx_describe_units_ceiling 2000", "cimx_renames_in_flight 1"] {
@@ -406,26 +712,61 @@ pub struct Pass {
     pub left: std::collections::BTreeMap<String, usize>,
     /// Per tag, how many pictures get it.
     pub added: std::collections::BTreeMap<String, usize>,
+    /// Per catch-all tag, how many pictures lose it because a specific value of its level arrived.
+    pub removed: std::collections::BTreeMap<String, usize>,
+    /// Per top folder, how many pictures show in it (or below it) after the pass.
+    pub folders: std::collections::BTreeMap<String, usize>,
+    /// Pictures that show in no folder at all after the pass.
+    pub unplaced: usize,
+    /// Of those, the pictures that wait for the classifier's answer (it was not asked yet), counted only in a dry run.
+    pub waiting_for_classifier: usize,
     /// Whether the tags were put on (`false`: a dry run).
     pub applied: bool,
 }
 
-/// One pass: read the whole library, add the tags of the plan (unless `apply` is false: a dry run), count what is
-/// left.
-pub async fn pass(client: &immich_api::Client, declaration: &Declaration, apply: bool) -> Result<Pass, immich_api::ApiError> {
-    let library = crate::gallery::read_library(client, true).await?;
-    let plan = plan(declaration, &library);
-    if apply && !plan.tag.is_empty() {
+/// How many of the library's pictures show in no folder of the layout.
+fn unplaced_in(layout: &crate::layout::Layout, library: &Library) -> usize {
+    let shown: BTreeSet<&String> = layout.listings.values().flat_map(|listing| listing.assets.iter()).collect();
+    library.pictures.keys().filter(|id| !shown.contains(id)).count()
+}
+
+/// One pass: read the whole library, add the tags of the plan and take off the catch-alls it replaces (unless `apply`
+/// is false: a dry run, which writes nothing), count what is left. With the classifier's state folder, its kept verdicts
+/// count and a picture it has not answered yet waits for it; without, nothing waits (the dry run's worst case: the
+/// classifier is taken to be unsure of everything, so the soft rules and the fallbacks place what is left).
+pub async fn pass(client: &immich_api::Client, declaration: &Declaration, apply: bool, classified: Option<&std::path::Path>) -> Result<Pass, immich_api::ApiError> {
+    let library = crate::gallery::read_library(client, declaration.media, true).await?;
+    let verdicts = classified.map(crate::classify::verdicts).unwrap_or_default();
+    let waiting = classified.is_some() && declaration.describe.classifier.is_some();
+    let plan = plan_with(declaration, &library, &verdicts, waiting);
+    if apply && !plan.is_empty() {
         crate::gallery::wait_for_metadata(client, std::time::Duration::from_secs(120)).await;
         crate::gallery::add_tags(client, &plan).await?;
+        crate::gallery::remove_tags(client, &plan).await?;
     }
-    let after = build(declaration, &plan.applied(&library));
+    let after_library = plan.applied(&library);
+    let after = build(declaration, &after_library);
     let pictures: BTreeSet<&String> = plan.tag.values().flatten().collect();
+    let unplaced = unplaced_in(&after, &after_library);
+    let waiting_for_classifier = if !apply && !waiting && declaration.describe.classifier.is_some() {
+        let held = plan_with(declaration, &library, &verdicts, true).applied(&library);
+        unplaced_in(&build(declaration, &held), &held).saturating_sub(unplaced)
+    } else {
+        0
+    };
     Ok(Pass {
         pictures_tagged: pictures.len(),
         tags_added: plan.tag.values().map(BTreeSet::len).sum(),
         left: crate::status::hunt_counts(&after.findings),
         added: plan.tag.iter().map(|(tag, ids)| (tag.clone(), ids.len())).collect(),
+        removed: plan.untag.iter().map(|(tag, ids)| (tag.clone(), ids.len())).collect(),
+        folders: declaration
+            .folders
+            .iter()
+            .map(|folder| (folder.name.clone(), crate::layout::pictures_under(&after, &[crate::layout::top_key(folder)]).len()))
+            .collect(),
+        unplaced,
+        waiting_for_classifier,
         applied: apply,
     })
 }
@@ -452,7 +793,7 @@ pub async fn describe_pass(client: &immich_api::Client, declaration: &Declaratio
     Ok(run.items.iter().filter(|item| item.status == "ok").count())
 }
 
-/// The keeper as a socket-started helper: every HTTP request on `listener` (the Gallery's workflow webhook, or anyone
+/// The keeper as a socket-started helper (for one declaration or several: one keeper, one ledger, one state): every HTTP request on `listener` (the Gallery's workflow webhook, or anyone
 /// on the network the socket is bound to) asks for a pass and is answered `202` at once; requests during a pass make one
 /// more pass after it. With a describer, each keeper pass is followed by a describing pass under the daily meter. It
 /// ends after `idle` without a request and without a pass, so it holds nothing while unused; there is no timer: a day
@@ -467,7 +808,7 @@ pub async fn describe_pass(client: &immich_api::Client, declaration: &Declaratio
 pub async fn serve(
     listener: tokio::net::TcpListener,
     client: immich_api::Client,
-    declaration: Declaration,
+    declarations: Vec<Declaration>,
     idle: std::time::Duration,
     describer: Option<std::sync::Arc<Describer>>,
     renames: Option<std::path::PathBuf>,
@@ -479,7 +820,7 @@ pub async fn serve(
     let one_at_a_time = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     loop {
         if running.as_ref().is_none_or(|task| task.is_finished()) && wanted.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            let (client, declaration, describer, renames, lock) = (client.clone(), declaration.clone(), describer.clone(), renames.clone(), one_at_a_time.clone());
+            let (client, declarations, describer, renames, lock) = (client.clone(), declarations.clone(), describer.clone(), renames.clone(), one_at_a_time.clone());
             running = Some(tokio::spawn(async move {
                 if let Some(state) = &renames {
                     let _held = lock.lock().await;
@@ -496,42 +837,46 @@ pub async fn serve(
                         Err(error) => log::warn!("case pass failed: {error}"),
                     }
                 }
-                match pass(&client, &declaration, true).await {
-                    Ok(done) => log::info!("keeper pass: {}", serde_json::to_string(&done).unwrap_or_default()),
-                    Err(error) => log::warn!("keeper pass failed: {error}"),
-                }
-                if let Some(describer) = &describer {
-                    match describe_pass(&client, &declaration, describer).await {
-                        Ok(described) => log::info!("describing pass: {described} described"),
-                        Err(error) => log::warn!("describing pass failed: {error}"),
+                for declaration in &declarations {
+                    match pass(&client, declaration, true, describer.as_ref().map(|describer| describer.state.as_path())).await {
+                        Ok(done) => log::info!("keeper pass: {}", serde_json::to_string(&done).unwrap_or_default()),
+                        Err(error) => log::warn!("keeper pass failed: {error}"),
                     }
-                    // Machine names applied to the files, where renames are on and share the describing state.
-                    if renames.as_deref() == Some(describer.state.as_path()) {
-                        let _held = lock.lock().await;
-                        match crate::filenames::plan(&client, &declaration, &describer.state).await {
-                            Ok(planned) => {
-                                let done = crate::filenames::apply(&client, &describer.state, &planned).await;
-                                log::info!("names: {} of {} files renamed", done.iter().filter(|(_, result)| result.is_ok()).count(), done.len());
-                            }
-                            Err(error) => log::warn!("names: {error}"),
+                    if let Some(describer) = &describer {
+                        match describe_pass(&client, declaration, describer).await {
+                            Ok(described) => log::info!("describing pass: {described} described"),
+                            Err(error) => log::warn!("describing pass failed: {error}"),
                         }
-                    }
-                    // Adopted theme values (declared by a person) given to the pictures described since.
-                    if declaration.themes.iter().any(|themes| declaration.kinds.get(&themes.kind).is_some_and(|kind| !kind.tags.is_empty())) {
-                        match crate::gallery::read_library(&client, false).await {
-                            Ok(library) => {
-                                for themes in &declaration.themes {
-                                    match crate::themes::adopt(&client, &declaration, &library, &describer.state, themes, true).await {
-                                        Ok(adopted) => log::info!("themes: {} pictures of {} given a {}", adopted.tag.values().map(BTreeSet::len).sum::<usize>(), themes.folder, themes.kind),
-                                        Err(error) => log::warn!("themes of {}: {error}", themes.folder),
+                        // Machine names applied to the files, where renames are on and share the describing state.
+                        if renames.as_deref() == Some(describer.state.as_path()) {
+                            let _held = lock.lock().await;
+                            match crate::filenames::plan(&client, declaration, &describer.state).await {
+                                Ok(planned) => {
+                                    let done = crate::filenames::apply(&client, &describer.state, &planned).await;
+                                    log::info!("names: {} of {} files renamed", done.iter().filter(|(_, result)| result.is_ok()).count(), done.len());
+                                }
+                                Err(error) => log::warn!("names: {error}"),
+                            }
+                        }
+                        // Adopted theme values (declared by a person) given to the pictures described since.
+                        if declaration.themes.iter().any(|themes| declaration.kinds.get(&themes.kind).is_some_and(|kind| !kind.tags.is_empty())) {
+                            match crate::gallery::read_library(&client, declaration.media, false).await {
+                                Ok(library) => {
+                                    for themes in &declaration.themes {
+                                        match crate::themes::adopt(&client, declaration, &library, &describer.state, themes, true).await {
+                                            Ok(adopted) => log::info!("themes: {} pictures of {} given a {}", adopted.tag.values().map(BTreeSet::len).sum::<usize>(), themes.folder, themes.kind),
+                                            Err(error) => log::warn!("themes of {}: {error}", themes.folder),
+                                        }
                                     }
                                 }
+                                Err(error) => log::warn!("themes: {error}"),
                             }
-                            Err(error) => log::warn!("themes: {error}"),
                         }
                     }
-                    // The state for the reporter, as the pass left it.
-                    let status = crate::status::describing(&describer.state, f64::from(declaration.describe.neurons_per_day), renames.as_deref());
+                }
+                // The state for the reporter, as the passes left it: one ledger, so one ceiling.
+                if let (Some(describer), Some(first)) = (&describer, declarations.first()) {
+                    let status = crate::status::describing(&describer.state, f64::from(first.describe.neurons_per_day), renames.as_deref());
                     if let Err(error) = crate::status::write_prometheus(&describer.state, &status) {
                         log::warn!("could not write {} in {}: {error}", crate::status::PROMETHEUS_FILE, describer.state.display());
                     }

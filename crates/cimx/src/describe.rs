@@ -62,6 +62,20 @@ pub struct Resolved {
     pub name: Vec<Vec<String>>,
     pub text_only_from: Option<usize>,
     pub max_tokens: u32,
+    /// The closed lists of the fields of kind `level`: the kind's tags, by field.
+    pub levels: BTreeMap<String, Vec<String>>,
+}
+
+/// The profile of a category with its closed lists (the tags of the kind each `level` field answers from).
+pub fn resolve_for(declaration: &Declaration, category: &str) -> Resolved {
+    let mut resolved = resolve(&declaration.describe.profile(category), &declaration.describe.language);
+    resolved.levels = resolved
+        .fields
+        .iter()
+        .filter(|(_, kind)| **kind == FieldKind::Level)
+        .filter_map(|(field, _)| declaration.kinds.get(field.strip_prefix(crate::declaration::LEVEL_PREFIX)?).map(|kind| (field.clone(), kind.tags.clone())))
+        .collect();
+    resolved
 }
 
 pub fn resolve(profile: &Profile, language: &str) -> Resolved {
@@ -73,27 +87,49 @@ pub fn resolve(profile: &Profile, language: &str) -> Resolved {
         name: profile.name.clone(),
         text_only_from: profile.text_only_from,
         max_tokens: profile.max_tokens,
+        levels: BTreeMap::new(),
     }
 }
 
-/// The category a picture comes with, from the free steps: the owner's own top folder tag (the first in the
-/// declaration's order), else the first declared metadata rule that matches. `None`: only the classifier can settle
-/// it (without one declared, such a picture is described with the `unknown` category's profile).
-pub fn category_of(declaration: &Declaration, tags: &BTreeSet<String>, file_name: &str, camera: Option<&str>) -> Option<String> {
-    if let Some(tag) = declaration.folders.iter().map(|folder| folder.tag()).find(|tag| tags.contains(*tag)) {
-        return Some(tag.to_owned());
-    }
+/// The first free classifying rule that matches a picture, by its file name and camera.
+pub fn classify_rule<'a>(declaration: &'a Declaration, file_name: &str, camera: Option<&str>) -> Option<&'a crate::declaration::ClassifyRule> {
     let name = file_name.to_lowercase();
-    declaration
-        .describe
-        .classify
+    declaration.describe.classify.iter().find(|rule| {
+        rule.camera.is_none_or(|wanted| wanted == camera.is_some())
+            && rule.prefix.as_deref().is_none_or(|prefix| name.starts_with(&prefix.to_lowercase()))
+            && rule.name.as_deref().is_none_or(|part| name.contains(&part.to_lowercase()))
+    })
+}
+
+/// The category a picture comes with, from the free steps: the owner's own top folder tag (the first in the
+/// declaration's order), else the first declared metadata rule that matches, and whether that rule is `soft` (the
+/// classifier may overrule it). `None`: only the classifier can settle it (without one declared, such a picture is
+/// described with the `unknown` category's profile).
+pub fn category_rule(declaration: &Declaration, tags: &BTreeSet<String>, file_name: &str, camera: Option<&str>) -> Option<(String, bool)> {
+    if let Some(tag) = declaration.folders.iter().map(|folder| folder.tag()).find(|tag| tags.contains(*tag)) {
+        return Some((tag.to_owned(), false));
+    }
+    classify_rule(declaration, file_name, camera).map(|rule| (rule.category.clone(), rule.soft))
+}
+
+/// The category a picture comes with, from the free steps (see [`category_rule`]).
+pub fn category_of(declaration: &Declaration, tags: &BTreeSet<String>, file_name: &str, camera: Option<&str>) -> Option<String> {
+    category_rule(declaration, tags, file_name, camera).map(|(category, _)| category)
+}
+
+/// The level tags an answer gives: for each field of kind `level`, the answered value when it is in the kind's closed
+/// list, else the kind's catch-all.
+pub fn level_tags(declaration: &Declaration, profile: &Resolved, answer: Option<&Answer>) -> Vec<String> {
+    let Some(answer) = answer else { return Vec::new() };
+    profile
+        .levels
         .iter()
-        .find(|rule| {
-            rule.camera.is_none_or(|wanted| wanted == camera.is_some())
-                && rule.prefix.as_deref().is_none_or(|prefix| name.starts_with(&prefix.to_lowercase()))
-                && rule.name.as_deref().is_none_or(|part| name.contains(&part.to_lowercase()))
+        .filter_map(|(field, values)| {
+            let value = answer.get(field).and_then(Value::as_str).map(|text| text.trim().to_lowercase()).unwrap_or_default();
+            let kind = declaration.kinds.get(field.strip_prefix(crate::declaration::LEVEL_PREFIX)?)?;
+            if values.contains(&value) { Some(value) } else { kind.catchall.clone() }
         })
-        .map(|rule| rule.category.clone())
+        .collect()
 }
 
 /// A city as a name part: cut before a connector word (`frankfurt am main` -> `frankfurt`, `bad vilbel` stays).
@@ -304,7 +340,7 @@ impl Facts {
     }
 }
 
-fn schema(fields: &BTreeMap<String, FieldKind>, categories: &[String]) -> Value {
+fn schema(fields: &BTreeMap<String, FieldKind>, categories: &[String], levels: &BTreeMap<String, Vec<String>>) -> Value {
     let properties: serde_json::Map<String, Value> = fields
         .iter()
         .map(|(name, kind)| {
@@ -315,6 +351,7 @@ fn schema(fields: &BTreeMap<String, FieldKind>, categories: &[String]) -> Value 
                 FieldKind::Phrases => json!({"type":"array","minItems":3,"maxItems":8,"items":{"type":"string","maxLength":30}}),
                 FieldKind::Count => json!({"type":"integer","minimum":0,"maximum":99}),
                 FieldKind::Category => json!({"type":"string","enum": categories}),
+                FieldKind::Level => json!({"type":"string","enum": levels.get(name).cloned().unwrap_or_default()}),
             };
             (name.clone(), rule)
         })
@@ -331,12 +368,17 @@ pub fn request(profile: &Resolved, categories: &[String], facts: &Facts, picture
         content.push(json!({"type":"image_url","image_url":{"url": format!("data:image/jpeg;base64,{data}")}}));
     }
     let format = if strict {
-        json!({"type":"json_schema","json_schema":{"name":"description","schema": schema(&profile.fields, categories),"strict":true}})
+        json!({"type":"json_schema","json_schema":{"name":"description","schema": schema(&profile.fields, categories, &profile.levels),"strict":true}})
     } else {
         json!({"type":"json_object"})
     };
+    // A closed list is part of the question, written from the kind's tags, so it is declared once.
+    let mut prompt = profile.prompt.clone();
+    for (field, values) in &profile.levels {
+        prompt.push_str(&format!("\nThe answer for {field} is exactly one of: {}.", values.join(", ")));
+    }
     json!({
-        "messages": [{"role":"system","content": profile.prompt}, {"role":"user","content": content}],
+        "messages": [{"role":"system","content": prompt}, {"role":"user","content": content}],
         "response_format": format,
         "chat_template_kwargs": {"enable_thinking": false},
         "max_completion_tokens": profile.max_tokens,
@@ -406,6 +448,8 @@ pub fn check(response: &Value, profile: &Resolved, categories: &[String]) -> (Re
                 FieldKind::Phrases => items().is_some_and(|items| (3..=8).contains(&items.len()) && items.iter().all(|item| !item.is_empty() && item.len() <= 30)),
                 FieldKind::Count => value.as_u64().is_some_and(|count| count <= 99),
                 FieldKind::Category => value.as_str().is_some_and(|text| categories.iter().any(|category| category == text)),
+                // Any word passes: an answer outside the closed list becomes the kind's catch-all when it is applied.
+                FieldKind::Level => value.as_str().is_some_and(|text| !text.trim().is_empty()),
             };
             if !fits {
                 return Err(format!("the field {name} breaks its kind"));
@@ -611,11 +655,11 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
     let settings = &declaration.describe;
     let limit = selection.limit;
     let meter = Meter::new(state, f64::from(settings.neurons_per_day));
-    let library = crate::gallery::read_library(client, true).await?;
+    let library = crate::gallery::read_library(client, declaration.media, true).await?;
     // The tags the keeper's free steps (source albums, the owner's albums, the rules) would give: a picture the keeper
     // has not reached yet is categorised as it will be.
-    let keeper = crate::keep::plan(declaration, &library);
     let mut verdicts = crate::classify::verdicts(state);
+    let keeper = crate::keep::plan_with(declaration, &library, &verdicts, settings.classifier.is_some());
     let question = settings.classifier.as_ref().map(|classifier| hash(&crate::classify::question(classifier).to_string()));
     let mut done = described(state);
     // One description per stack: its primary's; the members share it.
@@ -631,7 +675,7 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
     let mut stills: Vec<immich_api::Asset> = everything
         .into_iter()
         .filter(|asset| {
-            asset.kind == immich_api::AssetKind::Image
+            asset.kind == declaration.media.kind()
                 && !asset.is_trashed
                 && matches!(asset.visibility, immich_api::Visibility::Timeline | immich_api::Visibility::Archive)
                 && !not_primary.contains(&asset.id)
@@ -646,7 +690,10 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
         tags.extend(keeper.tag.iter().filter(|(_, ids)| ids.contains(id)).map(|(tag, _)| tag.clone()));
         tags
     };
-    let found_of = |asset: &immich_api::Asset| category_of(declaration, &tags_of(&asset.id), &asset.original_file_name, crate::gallery::camera_of(asset).as_deref());
+    let rule_of = |asset: &immich_api::Asset| category_rule(declaration, &tags_of(&asset.id), &asset.original_file_name, crate::gallery::camera_of(asset).as_deref());
+    // With a classifier, a picture a soft rule names is asked about: the classifier may overrule the rule.
+    let soft_of = |asset: &immich_api::Asset| rule_of(asset).filter(|(_, soft)| *soft && settings.classifier.is_some()).map(|(category, _)| category);
+    let found_of = |asset: &immich_api::Asset| if soft_of(asset).is_some() { None } else { rule_of(asset).map(|(category, _)| category) };
     let chosen: Vec<immich_api::Asset> = if !selection.ids.is_empty() {
         selection.ids.iter().filter_map(|id| by_id.get(id).cloned()).collect()
     } else if selection.spread {
@@ -670,7 +717,8 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
         let tags = library.pictures.get(&asset.id).map(|picture| picture.tags.clone()).unwrap_or_default();
         let camera = crate::gallery::camera_of(&asset);
         let found = found_of(&asset);
-        let category_from = match &found {
+        let soft = soft_of(&asset);
+        let mut category_from = match &found {
             Some(category) if tags.contains(category) => "tag",
             Some(_) => "rule",
             None => "classifier",
@@ -695,7 +743,7 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
         // A picture the classifier already left unsettled waits without another read of the Gallery.
         if let (None, Some(question)) = (&found, &question) {
             if let Some(verdict) = verdicts.get(&asset.id).filter(|verdict| verdict.question == *question) {
-                if crate::classify::settles(verdict, declaration, crate::keep::received(declaration, &library, &asset.id)).is_none() {
+                if soft.is_none() && crate::classify::settles(verdict, declaration, crate::keep::received(declaration, &library, &asset.id)).is_none() {
                     item.classifier = Some((verdict.category.clone(), verdict.probability));
                     item.status = if verdict.settled { "received-no-place" } else { "needs-classifier" }.to_owned();
                     item.category = "unsettled".to_owned();
@@ -769,17 +817,24 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             };
             if let Some(verdict) = verdict {
                 item.classifier = Some((verdict.category.clone(), verdict.probability));
-                let Some(settled) = crate::classify::settles(&verdict, declaration, crate::keep::received(declaration, &library, &asset.id)) else {
+                let settled = crate::classify::settles(&verdict, declaration, crate::keep::received(declaration, &library, &asset.id));
+                if let (None, Some(rule_category)) = (&settled, &soft) {
+                    // The classifier is not sure: the soft rule stands, and the picture is described as that category.
+                    category = rule_category.clone();
+                    category_from = "rule";
+                    item.category = category.clone();
+                } else if let Some(settled) = settled {
+                    category = settled;
+                    category_p = Some(verdict.probability);
+                    item.category = category.clone();
+                } else {
                     // Never guessed, and a received picture never among our own: it waits, and the hunt lists it.
                     item.status = if verdict.settled { "received-no-place" } else { "needs-classifier" }.to_owned();
                     item.category = "unsettled".to_owned();
                     run.items.push(item);
                     continue;
-                };
-                category = settled;
-                category_p = Some(verdict.probability);
-                item.category = category.clone();
-                if mode == Mode::Apply {
+                }
+                if category_p.is_some() && mode == Mode::Apply {
                     // The category is the top folder's tag, given to the picture and its stack's members; the keeper
                     // completes the levels it can read.
                     let mut plan = crate::layout::Plan::default();
@@ -790,7 +845,7 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
                 }
             }
         }
-        let profile = resolve(&settings.profile(&category), &settings.language);
+        let profile = resolve_for(declaration, &category);
         if !profile.model {
             item.status = "not-sent".to_owned();
             run.items.push(item);
@@ -902,6 +957,18 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
             break; // the meter is full for today
         }
         imbibe(client, &asset, &profile, &mut record, members.get(&asset.id).map(Vec::as_slice).unwrap_or_default()).await?;
+        // The closed-list answers are level tags (an answer outside the list, the catch-all): the keeper then takes
+        // the catch-all it gave while the picture waited off again, where a specific value arrived.
+        let levels = level_tags(declaration, &profile, record.answer.as_ref());
+        if !levels.is_empty() {
+            let mut plan = crate::layout::Plan::default();
+            for tag in levels {
+                let ids = plan.tag.entry(tag).or_default();
+                ids.insert(asset.id.clone());
+                ids.extend(members.get(&asset.id).into_iter().flatten().cloned());
+            }
+            crate::gallery::add_tags(client, &plan).await?;
+        }
         done.insert(asset.id.clone());
         crate::drive::write_durably(&done_file(state), &serde_json::to_vec(&done)?)?;
         item.status = record.status.clone();
@@ -950,7 +1017,7 @@ pub async fn recompose(client: &immich_api::Client, declaration: &Declaration, s
     for id in described(state) {
         let Ok(entry) = client.asset_metadata_entry(&id, METADATA_KEY).await else { continue };
         let Ok(mut record) = serde_json::from_value::<Record>(entry.value) else { continue };
-        let profile = resolve(&settings.profile(&record.category), &settings.language);
+        let profile = resolve_for(declaration, &record.category);
         let new = compose(&record.parts, &profile.name, &settings.names, &Context::of(record.answer.as_ref(), &profile.fields, &record.category));
         if new != record.name {
             changed.push(Renamed { id: id.clone(), old: record.name.clone(), new: new.clone() });
@@ -1150,5 +1217,53 @@ mod tests {
         assert!(may_write(Some(ours), Some(&hash(ours))), "our own last text");
         assert!(!may_write(Some("Our holiday, day 3"), None), "a person's text");
         assert!(!may_write(Some("Our holiday, day 3"), Some(&hash(ours))), "changed by a person since");
+    }
+
+    const LEVELS: &str = r#"
+[kinds.theme]
+tags = ["records", "things", "other"]
+catchall = "other"
+[[folders]]
+name = "photos"
+levels = ["theme"]
+[describe.profiles.photos]
+fields = { caption = "text", keywords = "phrases", level_theme = "level" }
+prompt = "Describe it."
+"#;
+
+    #[test]
+    fn a_closed_list_is_stated_in_the_question_and_an_answer_outside_it_becomes_the_catchall() {
+        let declaration = Declaration::parse(LEVELS).unwrap();
+        let profile = resolve_for(&declaration, "photos");
+        assert_eq!(profile.levels["level_theme"], ["records", "things", "other"], "the list is the kind's tags");
+        let body = request(&profile, &[], &Facts { taken: chrono::NaiveDate::from_ymd_opt(2026, 3, 9).unwrap().and_hms_opt(10, 0, 0).unwrap(), place: Vec::new(), camera: None, text: String::new() }, None, true);
+        assert_eq!(body["response_format"]["json_schema"]["schema"]["properties"]["level_theme"]["enum"], serde_json::json!(["records", "things", "other"]));
+        let prompt = body["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.contains("The answer for level_theme is exactly one of: records, things, other."), "{prompt}");
+        let answer = |theme: &str| -> Answer {
+            serde_json::from_value(json!({"caption": "A letter.", "keywords": ["a", "b", "c"], "level_theme": theme})).unwrap()
+        };
+        assert_eq!(level_tags(&declaration, &profile, Some(&answer("records"))), ["records"]);
+        assert_eq!(level_tags(&declaration, &profile, Some(&answer(" Things "))), ["things"], "case and blanks do not matter");
+        assert_eq!(level_tags(&declaration, &profile, Some(&answer("spaceships"))), ["other"], "outside the list: the catch-all");
+        assert_eq!(level_tags(&declaration, &profile, Some(&answer("none"))), ["other"]);
+        assert!(level_tags(&declaration, &profile, None).is_empty());
+        assert!(level_tags(&declaration, &resolve_for(&declaration, "unknown"), Some(&answer("records"))).is_empty(), "a profile without the field gives no level");
+        // A retry in plain JSON may answer outside the list: the check lets it through, the catch-all takes it.
+        let plain = json!({"result": {"choices": [{"message": {"content": "{\"caption\":\"A letter.\",\"keywords\":[\"a\",\"b\",\"c\"],\"level_theme\":\"spaceships\"}"}}],
+                           "usage": {"prompt_tokens": 100, "completion_tokens": 20}}});
+        assert!(check(&plain, &profile, &[]).0.is_ok());
+    }
+
+    #[test]
+    fn a_soft_rule_is_reported_as_such_and_a_top_folder_tag_is_never_soft() {
+        let declaration = Declaration::parse(
+            "[[folders]]\nname = \"photos\"\n[[folders]]\nname = \"ephemera\"\n[[describe.classify]]\ncategory = \"photos\"\nprefix = \"cam_\"\nsoft = true\n",
+        )
+        .unwrap();
+        let none: BTreeSet<String> = BTreeSet::new();
+        assert_eq!(category_rule(&declaration, &none, "cam_1.jpg", None), Some(("photos".to_owned(), true)));
+        assert_eq!(category_rule(&declaration, &["ephemera".to_owned()].into_iter().collect(), "cam_1.jpg", None), Some(("ephemera".to_owned(), false)), "the owner's own tag first");
+        assert_eq!(category_rule(&declaration, &none, "other.jpg", None), None);
     }
 }

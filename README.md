@@ -94,8 +94,8 @@ How tags become the tree:
 
 ### The keeper: tags for what the tree cannot place yet
 
-`cimx keep` reads the whole library and adds tags (never removes one, never deletes; the one exception is the
-helper's `--case`, below):
+`cimx keep` reads the whole library and adds tags (it never deletes; the only tags it takes off are a kind's
+catch-all value when a specific value of that level is there, and, with the helper's `--case`, below, case twins):
 
 - a picture in a declared source album (a phone's system album: its camera roll, its screenshots, a messenger's
   album) gets what that album signals, first and whatever the file's metadata says: a category (a top folder's tag)
@@ -105,9 +105,19 @@ helper's `--case`, below):
   album in the app);
 - otherwise the first matching `[[rules]]` entry gives it its first tags, and failing that a category the free
   `[[describe.classify]]` rules settle, when it is a top folder (`ephemera` for a camera-less `flyer`), becomes its tag;
+- a rule (`[[rules]]` or `[[describe.classify]]`) declared `ours = true` says that a picture it matches is ours,
+  whatever album an app saved it into: it is never "received", so `ours_only` folders take it. A rule declared
+  `soft = true` is the last word only when the classifier is not sure (with a classifier at work, the picture waits
+  for its answer; a sure answer overrules the rule). A source album declared `fallback = true` (it needs a
+  `category`) says something only when nothing else does: no rule and no classifier answer places the picture, and a
+  picture still waiting for the classifier is not given its fallback yet;
 - in a top folder declared `complete = true`, a missing level's value is read from the picture itself where its kind
   says how (`derive = "year"`, `"month"`, or `"camera"` with a `cameras` table), level by level in order; a level it
-  cannot read ends it, and `cimx hunt` lists the picture as `incomplete`.
+  cannot read ends it, and `cimx hunt` lists the picture as `incomplete`. A kind may declare a `catchall` (one of its
+  tags): a level nothing can fill gets it last, so no level holds a picture back, and the keeper takes it off again
+  when a specific value of that level arrives (it is never sticky);
+- a profile field of kind `level` named `level_<kind>` answers from the kind's tags, a closed list the question states:
+  the answer becomes the picture's value of that level, and an answer outside the list becomes the kind's catch-all.
 
 ```toml
 [kinds.device]
@@ -146,7 +156,18 @@ album = "Recently Saved"
 ours = false                        # received: no metadata rule applies, the classifier decides
 ```
 
-`cimx keep` runs one pass and prints what it did and what is left. `cimx keep --serve` is the helper next to the
+`cimx keep` runs one pass and prints what it did and what is left: the tags it adds and the catch-alls it takes off, the
+pictures that show in each top folder, and `unplaced`, the pictures no folder shows. With `--dry-run` it writes nothing;
+with `--classified DIR` (the classifier's state folder) the kept verdicts count and a picture the classifier has not
+answered yet waits, and without it nothing waits, so the dry run shows what the soft rules, the fallbacks and the
+catch-alls place by themselves (`waiting_for_classifier` counts the pictures a classifier would be asked about).
+
+A declaration shows one kind of media: images (the default) or, with `media = "video"`, videos. A tree of images never
+holds a video, and a tree of videos never holds an image; the hidden video half of a Live Photo belongs to its picture
+and is never shown as a video. A second tree for the other media is a second declaration file, mounted by a second
+instance of the drive. `cimx keep` takes several declarations (`-d images.toml -d videos.toml`, or `CIMX_DECLARATION`
+with the paths separated by `:`): one keeper serves them with one state folder and one daily ceiling (the declarations
+must declare the same `neurons_per_day`). `cimx keep --serve` is the helper next to the
 Gallery: started by systemd on its socket (or `--listen ADDR`), it answers every HTTP request with `202` at once and
 runs a pass (requests during a pass make one more after it), and ends after `--idle` seconds (60) without one; `--idle 0` keeps it running, for a place that cannot start it on demand.
 With `--describe DIR` (the describing state folder, the hosted model's credential in the environment) each keeper
@@ -214,7 +235,7 @@ threshold = 0.5                              # below it the picture is not guess
 edge = 384                                   # the long edge of the picture sent
 [describe.classifier.categories]             # the choices: top folders, one sentence each
 photos = "a photo taken with a camera of real people, places or things"
-screenshots = "a capture of a phone's or computer's screen"
+screenshots = "a capture taken inside the screen of a phone or computer: an app, a website or a chat as shown, no bezel, no hands"
 
 endpoints = ["workers"]                      # where descriptions come from (under [describe]): the hosted model
 

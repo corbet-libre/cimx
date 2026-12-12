@@ -26,6 +26,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Declaration {
+    /// The kind of media this tree shows: a tree shows images only or videos only. A second tree for the other media
+    /// is a second declaration file (and a second mount); one keeper can serve both.
+    #[serde(default, skip_serializing_if = "Media::is_image")]
+    pub media: Media,
     /// The kinds of tag, by name, each with its tags in the order their folders are listed.
     #[serde(default)]
     pub kinds: BTreeMap<String, Kind>,
@@ -49,6 +53,31 @@ pub struct Declaration {
     /// the top folder its pictures belong in; none declared: the built-in set ([`crate::case::default_aliases`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<crate::case::Alias>,
+}
+
+/// The kind of media a tree shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Media {
+    /// Still pictures (the default). A Live Photo's hidden video half is never shown on its own.
+    #[default]
+    Image,
+    /// Videos.
+    Video,
+}
+
+impl Media {
+    pub fn is_image(&self) -> bool {
+        *self == Media::Image
+    }
+
+    /// The Gallery's asset kind for it.
+    pub fn kind(self) -> immich_api::AssetKind {
+        match self {
+            Media::Image => immich_api::AssetKind::Image,
+            Media::Video => immich_api::AssetKind::Video,
+        }
+    }
 }
 
 /// One level whose values are proposed by machine: the top folder, the kind of its level, and how many values a
@@ -165,6 +194,9 @@ impl Default for Describe {
 /// The parts of a name that come from the Gallery rather than from the answer.
 pub const FACT_PARTS: [&str; 2] = ["city", "people_named"];
 
+/// The field of kind `level` that answers from the kind `theme` is called `level_theme`.
+pub const LEVEL_PREFIX: &str = "level_";
+
 /// A free rule for a picture's category: every condition given must hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,6 +211,14 @@ pub struct ClassifyRule {
     /// Its original file name contains this, case ignored (`screenshot`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// A picture this rule matches is our own, whatever album it was saved from: it is never "received", so a folder of
+    /// our own pictures takes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ours: bool,
+    /// The classifier may overrule this rule when it is sure: the rule's category is used only when the classifier is
+    /// not (and at once when no classifier is declared).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft: bool,
 }
 
 /// A source of descriptions.
@@ -299,6 +339,9 @@ pub enum FieldKind {
     Count,
     /// One of the declared categories.
     Category,
+    /// A value of a kind, named by the field: the field `level_theme` answers a value of the kind `theme`. One of the
+    /// kind's tags, a closed list the prompt states; an answer outside it becomes the kind's catch-all.
+    Level,
 }
 
 /// How the pictures of one category are described. Every part left out takes the built-in default's.
@@ -370,6 +413,11 @@ pub struct SourceAlbum {
     /// free rules then stop and the classifier decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ours: Option<bool>,
+    /// A fallback: used only when no free rule and no classifier answer places the picture (a phone's `Recently Saved`
+    /// holds what an app saved, so it says little). It still marks the picture received when `ours = false`, unless a
+    /// rule declared `ours` matches it. Needs a category: that is where such a picture goes in the end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
 }
 
 /// A rule for pictures without any top folder's tag: every condition given must hold.
@@ -381,9 +429,18 @@ pub struct Rule {
     /// The picture's metadata names a camera (`true`), or names none (`false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<bool>,
+    /// The original file name starts with this, case ignored (`img_`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
     /// The original file name contains this, case ignored (`screenshot`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// A picture this rule matches is our own, whatever album it was saved from (see [`ClassifyRule::ours`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ours: bool,
+    /// The classifier may overrule this rule when it is sure (see [`ClassifyRule::soft`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft: bool,
 }
 
 /// Where a kind's value can be read from the picture itself, to complete a top folder declared `complete`.
@@ -409,6 +466,11 @@ pub struct Kind {
     /// With `derive = "camera"`: per tag, the camera names (make and model, case ignored, contained) that mean it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cameras: BTreeMap<String, Vec<String>>,
+    /// The catch-all: one of `tags`. A picture in a `complete` folder that has no value of this level (nothing can be
+    /// read from it, nothing described it yet) gets it last, so no level holds a picture back; the keeper takes it off
+    /// again when a specific value arrives, so it is never sticky.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchall: Option<String>,
 }
 
 /// A folder at the root.
@@ -592,6 +654,9 @@ impl Declaration {
             if let Some(tag) = kind.cameras.keys().find(|tag| !kind.tags.contains(tag)) {
                 return Err(bad(&format!("`cameras` names `{tag}`, which is not one of its tags")));
             }
+            if let Some(tag) = kind.catchall.as_ref().filter(|tag| !kind.tags.contains(tag)) {
+                return Err(bad(&format!("`catchall` names `{tag}`, which is not one of its tags")));
+            }
         }
         let mut folder_names: Vec<String> = Vec::new();
         for folder in &self.folders {
@@ -632,6 +697,9 @@ impl Declaration {
             if let Some(tag) = source.tags.iter().find(|tag| !declared.contains(tag)) {
                 return Err(bad(format!("`{tag}` is not a declared tag")));
             }
+            if source.fallback && source.category.is_none() {
+                return Err(bad("a fallback needs a category: that is where its pictures go when nothing else places them".to_owned()));
+            }
             if source.ours == Some(false) && source.category.as_deref().is_some_and(|category| self.ours_only(category)) {
                 return Err(bad("a received picture cannot go into a folder of our own pictures only".to_owned()));
             }
@@ -641,6 +709,16 @@ impl Declaration {
             let fields = profile.fields.clone().unwrap_or_default();
             if fields.values().any(|kind| *kind == FieldKind::Category) && self.describe.categories.is_empty() {
                 return Err(bad("a field of kind category needs the declared categories".to_owned()));
+            }
+            for (field, _) in fields.iter().filter(|(_, kind)| **kind == FieldKind::Level) {
+                let kind_name = field.strip_prefix(LEVEL_PREFIX).unwrap_or_default();
+                match self.kinds.get(kind_name) {
+                    None => return Err(bad(format!("the field `{field}` is of kind level, so it is named `{LEVEL_PREFIX}` and a declared kind"))),
+                    Some(kind) if kind.catchall.is_none() => {
+                        return Err(bad(format!("the field `{field}` answers from the kind `{kind_name}`, which needs a `catchall` for an answer outside its tags")))
+                    }
+                    Some(_) => {}
+                }
             }
             for part in profile.description.iter().flat_map(|template| template.split('{').skip(1)) {
                 let field = part.split('}').next().unwrap_or_default();
@@ -677,8 +755,8 @@ impl Declaration {
             if !rule.tags.iter().any(|tag| top.contains(&tag.as_str())) {
                 return Err(bad("it gives no top folder's tag".to_owned()));
             }
-            if rule.camera.is_none() && rule.name.as_deref().is_none_or(str::is_empty) {
-                return Err(bad("it has no condition (`camera` or `name`)".to_owned()));
+            if rule.camera.is_none() && rule.name.as_deref().is_none_or(str::is_empty) && rule.prefix.as_deref().is_none_or(str::is_empty) {
+                return Err(bad("it has no condition (`camera`, `prefix` or `name`)".to_owned()));
             }
         }
         Ok(())
@@ -704,6 +782,11 @@ impl Declaration {
             folder.tag = Some(new.to_owned());
         }
         renamed
+    }
+
+    /// The catch-all values: each with the name of its kind.
+    pub fn catchalls(&self) -> BTreeMap<&str, &str> {
+        self.kinds.iter().filter_map(|(name, kind)| kind.catchall.as_deref().map(|tag| (tag, name.as_str()))).collect()
     }
 
     /// The kind a tag belongs to, if it is a level's value.
@@ -928,5 +1011,35 @@ mod tests {
         assert!(Declaration::parse("[kinds.k]\ntags = []\n[[folders]]\nname = \"a\"\nlevels = [\"k\"]\n").is_ok(), "a kind may be empty for now");
         assert!(matches!(refused("[[folders]]\nname = \"a\"\ncolour = \"red\"\n"), DeclarationError::Unparsable(_)));
         assert!(matches!(refused("[[folders]]\nname = \"a\"\ndelete = \"purge\"\n"), DeclarationError::Unparsable(_)));
+    }
+
+    #[test]
+    fn media_defaults_to_images_and_a_declaration_may_be_for_videos() {
+        let images = Declaration::parse("[[folders]]\nname = \"photos\"\n").unwrap();
+        assert_eq!(images.media, Media::Image);
+        assert!(!images.to_toml().contains("media"), "the default is not written");
+        let videos = Declaration::parse("media = \"video\"\n[[folders]]\nname = \"clips\"\n").unwrap();
+        assert_eq!((videos.media, videos.media.kind()), (Media::Video, immich_api::AssetKind::Video));
+        assert!(Declaration::parse("media = \"audio\"\n[[folders]]\nname = \"clips\"\n").is_err());
+        assert_eq!(Declaration::parse(&videos.to_toml()).unwrap(), videos);
+    }
+
+    #[test]
+    fn the_new_picture_rules_are_checked() {
+        let refused = |text: &str| Declaration::parse(text).unwrap_err().to_string();
+        let kinds = "[kinds.theme]\ntags = [\"records\", \"other\"]\n";
+        let folder = "[[folders]]\nname = \"photos\"\nlevels = [\"theme\"]\n";
+        let ok = Declaration::parse(&format!("{kinds}catchall = \"other\"\n{folder}")).unwrap();
+        assert_eq!(ok.catchalls().get("other"), Some(&"theme"));
+        assert!(refused(&format!("{kinds}catchall = \"misc\"\n{folder}")).contains("not one of its tags"), "a catch-all is one of the kind's tags");
+        assert!(refused(&format!("{kinds}{folder}[[source_albums]]\nalbum = \"Saved\"\nfallback = true\n")).contains("needs a category"));
+        let level = |kind: &str| format!("{kinds}{kind}{folder}[describe.profiles.photos]\nfields = {{ caption = \"text\", level_theme = \"level\" }}\n");
+        assert!(refused(&level("")).contains("needs a `catchall`"), "a closed list needs the catch-all an outside answer becomes");
+        assert!(Declaration::parse(&level("catchall = \"other\"\n")).is_ok());
+        assert!(refused(&format!("{kinds}catchall = \"other\"\n{folder}[describe.profiles.photos]\nfields = {{ theme = \"level\" }}\n")).contains("level_"));
+        // A rule may go by a file name's start alone, and says whether it is ours or soft.
+        let rules = format!("{kinds}{folder}[[rules]]\ntags = [\"photos\"]\nprefix = \"cam_\"\nours = true\nsoft = true\n");
+        let parsed = Declaration::parse(&rules).unwrap();
+        assert!(parsed.rules[0].ours && parsed.rules[0].soft);
     }
 }

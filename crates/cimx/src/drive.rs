@@ -489,7 +489,7 @@ impl Inner {
     /// Read the library and lay it out; a read that fails leaves the layout held, and says why.
     async fn read(&self) {
         let started = Instant::now();
-        match read_library(&self.client, false).await {
+        match read_library(&self.client, self.declared.media, false).await {
             Ok(library) => {
                 let (pictures, albums) = (library.pictures.len(), library.albums.len());
                 // Laying out and writing the library down durably is blocking work: off the runtime's workers, so the

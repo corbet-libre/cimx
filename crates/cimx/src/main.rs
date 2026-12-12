@@ -30,9 +30,10 @@ struct Cli {
     /// A file, readable by its owner only, holding an API key.
     #[arg(long, global = true, env = "CIMX_KEY_FILE")]
     key_file: Option<PathBuf>,
-    /// The declaration.
-    #[arg(short, long, global = true, env = "CIMX_DECLARATION")]
-    declaration: Option<PathBuf>,
+    /// The declaration. `keep` also takes several (repeat the option, or separate them with `:`): one keeper then serves
+    /// the trees of images and of videos with one state and one daily ceiling. Every other command takes one.
+    #[arg(short, long, global = true, env = "CIMX_DECLARATION", value_delimiter = ':')]
+    declaration: Vec<PathBuf>,
     /// Print results as JSON.
     #[arg(long, global = true)]
     json: bool,
@@ -114,9 +115,15 @@ enum Command {
     Keep {
         #[arg(long)]
         serve: bool,
-        /// List the tags it would add; put none on.
+        /// List the tags it would add and the catch-alls it would take off, and count the pictures per top folder and the
+        /// ones no folder shows; put none on.
         #[arg(long)]
         dry_run: bool,
+        /// Without --serve: the classifier's state folder (as `describe --state`). Its kept verdicts count, and a
+        /// picture it has not answered yet waits for it. Without it nothing waits: the classifier is taken to be unsure
+        /// of everything, so a dry run shows what the soft rules, the fallbacks and the catch-alls place by themselves.
+        #[arg(long, conflicts_with = "serve")]
+        classified: Option<PathBuf>,
         /// Without a socket from systemd: the address to listen on.
         #[arg(long)]
         listen: Option<String>,
@@ -227,7 +234,14 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Status { mount, state, hunt, renames, prom } = &cli.command {
         return status(&cli, mount.as_deref(), state.as_deref(), *hunt, renames.as_deref(), *prom);
     }
-    let declaration = Declaration::read(cli.declaration.as_deref().context("no declaration: give --declaration or CIMX_DECLARATION")?)?;
+    let declarations = cli.declaration.iter().map(|file| Declaration::read(file)).collect::<Result<Vec<_>, _>>()?;
+    let declaration = declarations.first().cloned().context("no declaration: give --declaration or CIMX_DECLARATION")?;
+    if declarations.len() > 1 && !matches!(cli.command, Command::Keep { .. }) {
+        bail!("only `keep` takes several declarations");
+    }
+    if let Some(other) = declarations.iter().find(|other| other.describe.neurons_per_day != declaration.describe.neurons_per_day) {
+        bail!("the declarations share one daily ceiling, but they declare {} and {} units", declaration.describe.neurons_per_day, other.describe.neurons_per_day);
+    }
     let client = client(cli.server.as_deref(), cli.key_file.as_deref())?;
     let runtime = tokio::runtime::Runtime::new()?;
     match cli.command {
@@ -323,7 +337,7 @@ fn run(cli: Cli) -> Result<()> {
             if declaration.themes.is_empty() {
                 anyhow::bail!("the declaration names no [[themes]] level");
             }
-            let library = runtime.block_on(cimx::gallery::read_library(&client, false))?;
+            let library = runtime.block_on(cimx::gallery::read_library(&client, declaration.media, false))?;
             for themes in &declaration.themes {
                 let proposal = runtime.block_on(cimx::themes::make(&client, &declaration, &library, &state, themes))?;
                 let adopted = runtime.block_on(cimx::themes::adopt(&client, &declaration, &library, &state, themes, apply))?;
@@ -360,10 +374,12 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Command::Keep { serve, dry_run, listen, idle, describe, renames, case } => {
+        Command::Keep { serve, dry_run, classified, listen, idle, describe, renames, case } => {
             if !serve {
-                let done = runtime.block_on(cimx::keep::pass(&client, &declaration, !dry_run))?;
-                println!("{}", serde_json::to_string_pretty(&done)?);
+                for declaration in &declarations {
+                    let done = runtime.block_on(cimx::keep::pass(&client, declaration, !dry_run, classified.as_deref()))?;
+                    println!("{}", serde_json::to_string_pretty(&done)?);
+                }
                 return Ok(());
             }
             let listener = match (cimx::keep::socket_from_systemd(), listen) {
@@ -385,7 +401,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             runtime.block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener)?;
-                cimx::keep::serve(listener, client.clone(), declaration.clone(), std::time::Duration::from_secs(idle), describer, renames, case).await;
+                cimx::keep::serve(listener, client.clone(), declarations.clone(), std::time::Duration::from_secs(idle), describer, renames, case).await;
                 Ok::<_, anyhow::Error>(())
             })?;
         }
@@ -423,7 +439,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Hunt { state } => {
-            let library = runtime.block_on(read_library(&client, true))?;
+            let library = runtime.block_on(read_library(&client, declaration.media, true))?;
             let mut layout = build(&declaration, &library);
             if let Some(state) = &state {
                 cimx::classify::mark(&mut layout.findings, &cimx::classify::verdicts(state), &declaration, &library);
@@ -445,7 +461,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Explain { path } => {
-            let library = runtime.block_on(read_library(&client, false))?;
+            let library = runtime.block_on(read_library(&client, declaration.media, false))?;
             let layout = build(&declaration, &library);
             let names = Names::new(&layout, &library);
             let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
@@ -460,7 +476,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Rmdir { path, apply } => {
-            let library = runtime.block_on(read_library(&client, false))?;
+            let library = runtime.block_on(read_library(&client, declaration.media, false))?;
             let layout = build(&declaration, &library);
             let names = Names::new(&layout, &library);
             let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
@@ -521,7 +537,7 @@ fn run(cli: Cli) -> Result<()> {
             print!("{}", renamed.to_toml());
         }
         Command::Where { asset_id } => {
-            let library = runtime.block_on(read_library(&client, false))?;
+            let library = runtime.block_on(read_library(&client, declaration.media, false))?;
             let layout = build(&declaration, &library);
             let names = Names::new(&layout, &library);
             let paths: Vec<String> = layout
@@ -562,8 +578,8 @@ fn status(cli: &Cli, mount: Option<&Path>, state: Option<&Path>, hunt: bool, ren
         let runtime = tokio::runtime::Runtime::new()?;
         report.online = Some(runtime.block_on(Client::new(server, None, USER_AGENT)?.ping()).is_ok());
         if hunt {
-            let declaration = Declaration::read(cli.declaration.as_deref().context("--hunt needs the declaration")?)?;
-            let library = runtime.block_on(read_library(&client(cli.server.as_deref(), cli.key_file.as_deref())?, true))?;
+            let declaration = Declaration::read(cli.declaration.first().context("--hunt needs the declaration")?)?;
+            let library = runtime.block_on(read_library(&client(cli.server.as_deref(), cli.key_file.as_deref())?, declaration.media, true))?;
             let mut findings = build(&declaration, &library).findings;
             cimx::classify::mark(&mut findings, &cimx::classify::verdicts(&state), &declaration, &library);
             report.hunt = Some(cimx::status::hunt_counts(&findings));

@@ -9,7 +9,7 @@ use futures_util::{StreamExt, TryStreamExt};
 use immich_api::{ApiError, AssetQuery, Client, Visibility};
 use immich_mount_core::model::Asset;
 
-use crate::declaration::Declaration;
+use crate::declaration::{Declaration, Media};
 use crate::layout::{AlbumInfo, Library, Picture, StackInfo};
 
 /// The largest page Immich serves.
@@ -17,9 +17,10 @@ const PAGE_SIZE: u32 = 1000;
 /// Searches in flight at once.
 const PARALLEL: usize = 4;
 
-/// Whether an Asset belongs in the tree at all: not in the trash, not hidden or locked away.
-fn is_shown(asset: &immich_api::Asset) -> bool {
-    !asset.is_trashed && matches!(asset.visibility, Visibility::Timeline | Visibility::Archive)
+/// Whether an Asset belongs in the tree of `media`: of that kind, not in the trash, not hidden or locked away. The
+/// video half of a Live Photo is hidden by the Gallery, so it never shows as a video: it belongs to its picture.
+fn is_shown(asset: &immich_api::Asset, media: Media) -> bool {
+    !asset.is_trashed && asset.kind == media.kind() && matches!(asset.visibility, Visibility::Timeline | Visibility::Archive)
 }
 
 pub(crate) fn to_asset(asset: immich_api::Asset) -> Asset {
@@ -44,8 +45,9 @@ pub(crate) fn camera_of(asset: &immich_api::Asset) -> Option<String> {
 /// A picture as a search finds it, with its camera.
 type Found = (Asset, Option<String>);
 
-async fn search(client: &Client, query: AssetQuery) -> Result<Vec<Found>, ApiError> {
-    Ok(client.search_all_assets(&query, PAGE_SIZE).await?.into_iter().filter(is_shown).map(|asset| (to_asset_ref(&asset), camera_of(&asset))).collect())
+async fn search(client: &Client, query: AssetQuery, media: Media) -> Result<Vec<Found>, ApiError> {
+    let query = AssetQuery { kind: Some(media.kind()), ..query };
+    Ok(client.search_all_assets(&query, PAGE_SIZE).await?.into_iter().filter(|asset| is_shown(asset, media)).map(|asset| (to_asset_ref(&asset), camera_of(&asset))).collect())
 }
 
 fn to_asset_ref(asset: &immich_api::Asset) -> Asset {
@@ -53,9 +55,10 @@ fn to_asset_ref(asset: &immich_api::Asset) -> Asset {
 }
 
 
-/// The library as the layout needs it: every picture carrying a tag of the user's, with those tags, and every album
-/// with its pictures. With `everything`, also the pictures without any tag, which only the hunt needs.
-pub async fn read_library(client: &Client, everything: bool) -> Result<Library, ApiError> {
+/// The library as the layout needs it: every picture of `media` carrying a tag of the user's, with those tags, and
+/// every album with its pictures of that media. With `everything`, also the pictures without any tag, which only the
+/// hunt needs. A tree of images never holds a video and a tree of videos never holds an image.
+pub async fn read_library(client: &Client, media: Media, everything: bool) -> Result<Library, ApiError> {
     let me = client.me().await.ok().map(|me| me.id);
     let tags = client.tags().await?;
     // Names are read in lower case: twins that differ only by case are one tag and one album name in the tree. Of
@@ -66,7 +69,7 @@ pub async fn read_library(client: &Client, everything: bool) -> Result<Library, 
     let tagged: Vec<(String, Vec<Found>)> = futures_util::stream::iter(tags)
         .map(|tag| async move {
             let query = AssetQuery { tag_ids: Some(vec![tag.id]), ..AssetQuery::default() };
-            Ok::<_, ApiError>((crate::case::lower(&tag.value), search(client, query).await?))
+            Ok::<_, ApiError>((crate::case::lower(&tag.value), search(client, query, media).await?))
         })
         .buffer_unordered(PARALLEL)
         .try_collect()
@@ -75,13 +78,13 @@ pub async fn read_library(client: &Client, everything: bool) -> Result<Library, 
     let in_albums: Vec<(immich_api::Album, Vec<Found>)> = futures_util::stream::iter(albums)
         .map(|album| async move {
             let query = AssetQuery { album_ids: Some(vec![album.id.clone()]), ..AssetQuery::default() };
-            let assets = search(client, query).await?;
+            let assets = search(client, query, media).await?;
             Ok::<_, ApiError>((album, assets))
         })
         .buffer_unordered(PARALLEL)
         .try_collect()
         .await?;
-    let all = if everything { search(client, AssetQuery::default()).await? } else { Vec::new() };
+    let all = if everything { search(client, AssetQuery::default(), media).await? } else { Vec::new() };
     let stacks = client.stacks(None).await?;
 
     let mut library = Library { tags: tag_list, ..Library::default() };
@@ -170,6 +173,22 @@ pub async fn add_tags(client: &Client, plan: &crate::layout::Plan) -> Result<(),
     Ok(())
 }
 
+/// Take the plan's `untag` tags off: the keeper's catch-alls that a specific value replaced. Nothing else is carried out
+/// here.
+pub async fn remove_tags(client: &Client, plan: &crate::layout::Plan) -> Result<(), ApiError> {
+    if plan.untag.is_empty() {
+        return Ok(());
+    }
+    let ids = crate::case::ids_by_lower_value(client.tags().await?.into_iter().map(|tag| (tag.value, tag.id)));
+    for (tag, assets) in &plan.untag {
+        // A tag the Gallery does not have is on nothing.
+        if let Some(tag_id) = ids.get(tag) {
+            client.untag_assets(tag_id, &assets.iter().cloned().collect::<Vec<_>>()).await?;
+        }
+    }
+    Ok(())
+}
+
 /// The triggers whose workflows wake the keeper: a picture arrived, and its metadata was read (its date and camera).
 pub const KEEPER_TRIGGERS: [&str; 2] = ["AssetCreate", "AssetMetadataExtraction"];
 
@@ -237,5 +256,147 @@ pub async fn wait_for_metadata(client: &Client, limit: std::time::Duration) {
         }
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(std::time::Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// A Gallery that answers every search with the same four assets whatever the filter says (a server, or a version,
+    /// that ignored the request's `type`), and keeps the search bodies it was sent. Everything else answers an empty list.
+    pub(crate) async fn fake_gallery() -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let searches = Arc::new(Mutex::new(Vec::new()));
+        let kept = searches.clone();
+        let item = |id: &str, name: &str, kind: &str, visibility: &str, trashed: bool, extra: &str| {
+            format!(
+                r#"{{"id":"{id}","originalFileName":"{name}","fileCreatedAt":"2026-03-09T10:00:00.000Z","localDateTime":"2026-03-09T10:00:00.000Z","type":"{kind}","visibility":"{visibility}","isTrashed":{trashed}{extra}}}"#
+            )
+        };
+        let items = [
+            item("still", "IMG_0001.JPG", "IMAGE", "timeline", false, r#","livePhotoVideoId":"motion""#),
+            item("motion", "IMG_0001.MOV", "VIDEO", "hidden", false, ""),
+            item("clip", "IMG_0002.MOV", "VIDEO", "timeline", false, ""),
+            item("gone", "IMG_0003.MOV", "VIDEO", "timeline", true, ""),
+            item("shot", "IMG_0004.PNG", "IMAGE", "archive", false, ""),
+        ]
+        .join(",");
+        let search = format!(r#"{{"assets":{{"items":[{items}],"nextCursor":null}}}}"#);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (kept, search) = (kept.clone(), search.clone());
+                tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let count = stream.read(&mut chunk).await.unwrap_or(0);
+                        if count == 0 {
+                            break;
+                        }
+                        received.extend_from_slice(&chunk[..count]);
+                        if let Some(end) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&received[..end]).to_lowercase();
+                            let length: usize = head.lines().find_map(|line| line.strip_prefix("content-length:")).and_then(|value| value.trim().parse().ok()).unwrap_or(0);
+                            if received.len() >= end + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&received).into_owned();
+                    let body = if text.starts_with("POST") && text.contains("/search/metadata") {
+                        kept.lock().unwrap().push(text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned());
+                        search
+                    } else {
+                        "[]".to_owned()
+                    };
+                    let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (address, searches)
+    }
+
+    #[tokio::test]
+    async fn the_image_tree_shows_images_only_and_the_video_tree_videos_only_and_a_live_photos_motion_part_is_no_video() {
+        let (server, searches) = fake_gallery().await;
+        let client = Client::new(&server, None, "cimx-tests").unwrap();
+        let ids = |library: &Library| library.pictures.keys().cloned().collect::<Vec<_>>();
+        let images = read_library(&client, Media::Image, true).await.unwrap();
+        assert_eq!(ids(&images), ["shot", "still"], "no video, whatever the server sends: the clip, the trashed one and the hidden motion part stay out");
+        let videos = read_library(&client, Media::Video, true).await.unwrap();
+        assert_eq!(ids(&videos), ["clip"], "the hidden motion part of the Live Photo is not a video; it belongs to its picture");
+        let bodies = searches.lock().unwrap().clone();
+        assert!(bodies.iter().any(|body| body.contains(r#""type":{"eq":"IMAGE"}"#)) && bodies.iter().any(|body| body.contains(r#""type":{"eq":"VIDEO"}"#)), "the search itself asks for the media: {bodies:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_counts_the_pictures_per_folder_and_those_no_folder_shows_for_each_tree() {
+        let (server, _) = fake_gallery().await;
+        let client = Client::new(&server, None, "cimx-tests").unwrap();
+        let images = Declaration::parse(
+            "[kinds.year]\ntags = [\"2026\"]\nderive = \"year\"\n[[folders]]\nname = \"photos\"\nlevels = [\"year\"]\ncomplete = true\n\
+             [[folders]]\nname = \"screenshots\"\nlevels = [\"year\"]\ncomplete = true\n[[rules]]\ntags = [\"screenshots\"]\nname = \".png\"\n\
+             [[source_albums]]\nalbum = \"Recents\"\ncategory = \"photos\"\nfallback = true\n",
+        )
+        .unwrap();
+        let done = crate::keep::pass(&client, &images, false, None).await.unwrap();
+        assert!(!done.applied);
+        assert_eq!((done.unplaced, done.folders["screenshots"], done.folders["photos"]), (1, 1, 0), "the still has no rule and is in no album: unplaced; the screenshot by its name");
+        let videos = Declaration::parse(
+            "media = \"video\"\n[kinds.year]\ntags = [\"2026\"]\nderive = \"year\"\n[[folders]]\nname = \"clips\"\nlevels = [\"year\"]\ncomplete = true\n\
+             [[rules]]\ntags = [\"clips\"]\nname = \".mov\"\n",
+        )
+        .unwrap();
+        let done = crate::keep::pass(&client, &videos, false, None).await.unwrap();
+        assert_eq!((done.unplaced, done.folders["clips"]), (0, 1), "the one video, tagged by its rule and placed under its year");
+        assert_eq!(done.added["clips"], 1);
+    }
+
+    fn asset(kind: immich_api::AssetKind, visibility: Visibility, trashed: bool) -> immich_api::Asset {
+        let now = chrono::Utc::now();
+        immich_api::Asset {
+            id: "a".into(),
+            original_file_name: "a".into(),
+            file_created_at: now,
+            local_date_time: now.naive_utc(),
+            file_modified_at: now,
+            created_at: now,
+            updated_at: now,
+            kind,
+            visibility,
+            is_trashed: trashed,
+            is_favorite: false,
+            checksum: String::new(),
+            original_mime_type: None,
+            file_size: None,
+            city: None,
+            country: None,
+            make: None,
+            model: None,
+            description: None,
+            duration_ms: None,
+            stack_id: None,
+            live_photo_video_id: None,
+        }
+    }
+
+    #[test]
+    fn what_is_shown_depends_on_the_media_the_visibility_and_the_trash() {
+        use immich_api::AssetKind::{Image, Video};
+        assert!(is_shown(&asset(Image, Visibility::Timeline, false), Media::Image));
+        assert!(is_shown(&asset(Video, Visibility::Archive, false), Media::Video));
+        assert!(!is_shown(&asset(Video, Visibility::Timeline, false), Media::Image));
+        assert!(!is_shown(&asset(Image, Visibility::Timeline, false), Media::Video));
+        assert!(!is_shown(&asset(Video, Visibility::Hidden, false), Media::Video), "a Live Photo's motion part");
+        assert!(!is_shown(&asset(Video, Visibility::Locked, false), Media::Video));
+        assert!(!is_shown(&asset(Image, Visibility::Timeline, true), Media::Image));
+        assert!(!is_shown(&asset(immich_api::AssetKind::Other("AUDIO".into()), Visibility::Timeline, false), Media::Image));
     }
 }

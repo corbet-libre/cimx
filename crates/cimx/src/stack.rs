@@ -174,7 +174,7 @@ pub struct Run {
 /// Find the stacks of the library; with `apply`, make them (`POST /stacks`, the primary first).
 pub async fn run(client: &immich_api::Client, declaration: &crate::declaration::Declaration, apply: bool) -> Result<Run, immich_api::ApiError> {
     use futures_util::StreamExt;
-    let library = crate::gallery::read_library(client, false).await?;
+    let library = crate::gallery::read_library(client, crate::declaration::Media::Image, false).await?;
     let top: BTreeSet<&str> = declaration.folders.iter().map(|folder| folder.tag()).collect();
     let mut albums_of: HashMap<&str, BTreeSet<String>> = HashMap::new();
     for album in &library.albums {
