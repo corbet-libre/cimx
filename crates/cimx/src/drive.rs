@@ -155,6 +155,9 @@ struct Inner {
     not_uploaded: Mutex<PathBuf>,
     /// One writer of `cimx.prom` at a time, so the file is always the latest state.
     prom: Mutex<()>,
+    /// The hunt's counts by fault from the library last laid out (`None` before the first read). The drive reads only
+    /// the pictures that carry a tag, so `untagged` is not among them; `cimx status --hunt` counts that one.
+    hunt: Mutex<Option<std::collections::BTreeMap<String, usize>>>,
 }
 
 impl Drive {
@@ -192,6 +195,7 @@ impl Drive {
             layout_cache: state.join("layout-cache.json"),
             not_uploaded: Mutex::new(crate::status::data_directory().join("not-uploaded")),
             prom: Mutex::new(()),
+            hunt: Mutex::new(None),
         });
         inner.restore_layout();
         Ok(Drive { inner })
@@ -327,6 +331,7 @@ impl Inner {
         let status = crate::status::Status {
             online: Some(self.online.load(Ordering::SeqCst)),
             describe_units_used: None,
+            hunt: self.hunt.lock().expect("hunt lock").clone(),
             ..crate::status::local(&self.state, &self.not_uploaded.lock().expect("folder lock"), None, None)
         };
         if let Err(error) = crate::status::write_prometheus(&self.state, &status) {
@@ -448,9 +453,11 @@ impl Inner {
                 change(&mut library);
             }
             let layout = build(&self.declaration(), &library);
+            *self.hunt.lock().expect("hunt lock") = Some(crate::status::hunt_counts(&layout.findings));
             let read_at = (!self.read_again.swap(false, Ordering::SeqCst)).then(Instant::now);
             *held = Some(Held { built: Arc::new(Built { library, layout }), read_at });
         }
+        self.write_prom();
         let laid_out = self.laid_out.lock().expect("notice lock").clone();
         if let Some(laid_out) = laid_out {
             laid_out();
@@ -1285,6 +1292,19 @@ mod tests {
         assert_eq!(picture_ids(&restarted.list(&path(&["f:photos", "a:al"])).await.unwrap()), ["p1"]);
         assert!(started.elapsed() < Duration::from_millis(500), "no visit waits for the read: {:?}", started.elapsed());
         serving.abort();
+    }
+
+    #[tokio::test]
+    async fn a_read_library_puts_the_hunt_counts_into_the_state_file() {
+        let state = state();
+        let drive = drive(&state);
+        drive.hold(Library::default());
+        let mut read = library_with_album("Trip");
+        read.albums[0].asset_ids.clear();
+        drive.inner.install(read);
+        let text = std::fs::read_to_string(state.join("cimx.prom")).unwrap();
+        assert!(text.contains("# TYPE cimx_hunt_findings gauge"), "{text}");
+        assert!(text.lines().any(|line| line == "cimx_hunt_findings{fault=\"album-unplaced\"} 1"), "{text}");
     }
 
     #[tokio::test]
