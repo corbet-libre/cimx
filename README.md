@@ -82,6 +82,13 @@ How tags become the tree:
   and letters before the extension, from the second on (`beach.jpg`, `beach_b.jpg`, `beach_c.jpg`, after `_z` comes
   `_ba`; a folder `trip_b`). No digit, no space: numbers in names are left for other meanings. Files are named by
   their original names.
+- A stack shows as one folder where its lead would show (inside an album folder too), named after the lead's file
+  name without its number and extension (`lake_mountains_1.jpg` leads the folder `lake_mountains`; a name without
+  the lead's `_1` stays whole). Inside are the stack's members that folder shows, the lead first, by their own
+  numbered names; they do not show beside it. A member whose tags put it elsewhere shows there as a plain picture.
+  With the lead not shown (in the trash), the first member shown takes its place and the folder keeps the lead's
+  name. A stack folder clashing with a file or an album folder of the same name is marked as above. The tree tells
+  stack and album folders apart by their keys, never by a name.
 - A declaration that gives one tag two meanings (two kinds, or a folder's tag and a level's value; names compared
   without case) is refused. So with `skip`, values of different kinds never meet by name in one folder.
 
@@ -365,6 +372,8 @@ sections.
 | Save under a temporary name and rename it (`.part`, `.tmp`, `.temp`, `.crdownload`, `~`, and GIO's and rsync's names) | Held until it has its final name, then uploaded once |
 | Make a folder in a tag folder | It is an album, placed where it was made. Until its first picture it exists only on this computer; that picture makes the album in Immich. A name a folder there already has is refused, a declared tag folder's included. No folders at the root, none inside an album |
 | Save a picture into an album folder | Uploaded, given the tags of the album's place, and added to the album |
+| Save or copy a picture into a stack folder | Uploaded (or, in an `add` folder, the picture the library has), given the tags of the stack's place, and added to the stack as its last member, so it takes the next number when the naming pass names it. The Gallery adds to no stack, so the stack is made anew with the lead first (it gets a new id; a picture in another stack leaves that one first) |
+| Make a folder beside a stack folder | An album, as in any tag folder: a folder made in the tree is never a stack. None inside a stack folder |
 | Save while the server cannot be reached | The file waits in an outbox in the drive's data folder, written to disk before `close()` returns, and goes up when the server is back (oldest first); one the server then refuses is kept in `outbox/failed/`. Folders, deleting, moving and renaming are refused while offline (see "Without the server") |
 | Save a file that is not a photo or video | Refused before a byte is copied ("Operation not supported") |
 | Save `desktop.ini`, `.DS_Store`, `Thumbs.db` or `._*` | Accepted and thrown away: nothing is uploaded, nothing is shown |
@@ -376,6 +385,11 @@ sections.
 | Delete a file | `delete = "picture"`: the picture goes to Immich's trash and shows nowhere. `"tag"`: the top folder's tag comes off (in an album folder: the album membership), and the picture stays wherever else it shows; one that would then show nowhere goes to the trash with its tags |
 | Delete a tag folder (`rmdir`, also when not empty, or `cimx rmdir`) | Its tag comes off every picture in it and below it (in a `strict` tree also their deeper levels' tags that no other top folder of theirs uses). A picture that would then show nowhere but in the folders above goes to the trash instead, with its tags, so restoring it puts it back. The folder itself is declared, so it is still there, empty |
 | Delete an album folder | The album is deleted; its pictures stay, with their tags |
+| Delete a file in a stack folder | As in any folder of that top folder (`delete = "picture"` or `"tag"`); the rest of the stack stays. `rm -r` on a stack folder so trashes its members file by file, and the folder goes with its last member |
+| Delete a stack folder (`rmdir`) | As an album folder: the stack is deleted; its pictures stay, with their tags, and show as plain pictures |
+| Move a picture into a stack folder | The tags change as for any move to the stack's place, then it joins the stack as its last member (as saving into it does) |
+| Move a picture out of a stack folder | It leaves the stack and shows as a plain picture where it lands. The lead leaving hands the lead to the next member first (the Gallery refuses to remove a lead); a stack left with one member is deleted |
+| Rename a stack folder in place | The lead's file name is renamed for real, keeping its number and extension (`alps` makes `alps_1.jpg`), by the helper as for a file; without one, "Operation not permitted". A stack folder cannot be moved elsewhere |
 | Move a file to another folder | The old folder's tags that the new one lacks come off, the new one's go on; album folders add or remove the membership. Across top folders too |
 | Move a tag folder into another folder (same name) | Every picture in it changes the tags of the two paths; deeper tags stay |
 | Move an album folder | Its pictures change the tags of the album's place |
@@ -457,6 +471,7 @@ useful while Immich cannot be reached, a restart included:
 | The library as last read | `layout-cache.json`, written durably after every read of the library and loaded at start | Folders list their pictures as that read had them, however long ago it was (a restart with no read behind it lists the declared folders, empty). Changes made in Immich meanwhile show once the server answers |
 | Saves | `outbox/`: the file and what it is, on disk before `close()` returns | They wait and go up oldest first when the server is back; a file the server cannot be reached for stays in place, one it refuses moves to `outbox/failed/` |
 | Albums made in the tree | `pending-albums.json` | They stay until their first picture |
+| Stacks | `layout-cache.json`, with the library | Stack folders list their members as the last read had them; a save into a stack folder waits in the outbox and joins the stack when it goes up (if that stack was made anew meanwhile, the save is kept in `outbox/failed/`) |
 
 What needs the server is refused at once, with the reason ("the Immich server cannot be reached: deleting a picture
 needs the server"), and nothing is queued for later: making a folder, deleting a picture or a folder, moving a picture

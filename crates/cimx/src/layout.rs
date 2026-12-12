@@ -14,8 +14,12 @@
 //!   only. Inside the album are all its pictures; outside it, in that top folder, they do not show.
 //! - An album whose tagged pictures share no top folder stretches over several paths: it shows nowhere.
 //! - A declared tag folder keeps its name; an album of the same name in that folder gets a counter.
+//! - A stack shows as one folder where its lead would show (in an album folder too), named after the lead's file name
+//!   without its number and extension; inside are its members shown in that folder, the lead first. They do not show
+//!   beside it. Where the lead is not shown (in the trash, say), the first member shown takes its place.
 //!
-//! Folders are keyed by parts: `f:<top folder>`, `t:<tag>` and `a:<album id>`, from the root down.
+//! Folders are keyed by parts: `f:<top folder>`, `t:<tag>`, `a:<album id>` and `s:<stack id>`, from the root down. A
+//! stack folder and an album folder are told apart by their key, never by their name.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -46,6 +50,16 @@ pub struct AlbumInfo {
     pub asset_ids: Vec<String>,
 }
 
+/// A stack, with the ids of its members in the Gallery's order, the lead first, and the lead's file name (kept also
+/// while the lead itself is not shown).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StackInfo {
+    pub id: String,
+    pub lead: String,
+    pub lead_name: String,
+    pub members: Vec<String>,
+}
+
 /// What the layout is made from.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Library {
@@ -54,6 +68,9 @@ pub struct Library {
     pub albums: Vec<AlbumInfo>,
     /// The user's tags as Immich has them, by id and value.
     pub tags: Vec<(String, String)>,
+    /// The stacks (a library kept before stacks were read has none).
+    #[serde(default)]
+    pub stacks: Vec<StackInfo>,
 }
 
 /// One folder of the tree: subfolders, and the ids of the pictures in it.
@@ -102,11 +119,16 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Every folder path that holds the picture.
+    /// Every folder path that holds the picture. A picture in a stack folder shows where the stack folder is.
     pub fn paths_of(&self, asset_id: &str) -> Vec<Vec<String>> {
-        let mut paths: Vec<Vec<String>> =
-            self.listings.iter().filter(|(_, listing)| listing.assets.iter().any(|id| id == asset_id)).map(|(path, _)| path.clone()).collect();
+        let mut paths: Vec<Vec<String>> = self
+            .listings
+            .iter()
+            .filter(|(_, listing)| listing.assets.iter().any(|id| id == asset_id))
+            .map(|(path, _)| if is_stack_path(path) { path[..path.len() - 1].to_vec() } else { path.clone() })
+            .collect();
         paths.sort();
+        paths.dedup();
         paths
     }
 }
@@ -121,6 +143,27 @@ pub fn tag_key(tag: &str) -> String {
 
 pub fn album_key(album_id: &str) -> String {
     format!("a:{album_id}")
+}
+
+pub fn stack_key(stack_id: &str) -> String {
+    format!("s:{stack_id}")
+}
+
+/// Whether the folder at `path` is a stack folder.
+pub fn is_stack_path(path: &[String]) -> bool {
+    path.last().is_some_and(|part| part.starts_with("s:"))
+}
+
+/// The name of a stack's folder: its lead's file name without the extension and without the lead's number (`_1`).
+pub fn stack_folder_name(lead_name: &str) -> String {
+    let stem = match lead_name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => lead_name,
+    };
+    match stem.strip_suffix("_1") {
+        Some(base) if !base.is_empty() => base.to_owned(),
+        _ => stem.to_owned(),
+    }
 }
 
 fn reserved(key: String, name: &str) -> ExtensionFolder {
@@ -256,8 +299,36 @@ pub fn build(declaration: &Declaration, library: &Library) -> Layout {
         });
         listing.assets.dedup();
     }
+    show_stacks(&mut layout, library);
     layout.findings.sort();
     layout
+}
+
+/// Turn each stack into one folder in every folder that shows its lead (or, with the lead not shown, its first member
+/// shown), holding the members that folder shows, the lead first; they leave the folder itself. A member whose tags
+/// put it elsewhere shows there, as a plain picture.
+fn show_stacks(layout: &mut Layout, library: &Library) {
+    for stack in &library.stacks {
+        let members: Vec<String> = stack.members.iter().filter(|id| library.pictures.contains_key(*id)).cloned().collect();
+        let Some(anchor) = members.first() else { continue };
+        let mut places: Vec<Vec<String>> =
+            layout.listings.iter().filter(|(path, listing)| !is_stack_path(path) && listing.assets.contains(anchor)).map(|(path, _)| path.clone()).collect();
+        places.sort();
+        for place in places {
+            let listing = layout.listings.get_mut(&place).expect("found above");
+            let here: Vec<String> = members.iter().filter(|id| listing.assets.contains(id)).cloned().collect();
+            listing.assets.retain(|id| !here.contains(id));
+            listing.folders.push(ExtensionFolder {
+                key: stack_key(&stack.id),
+                name: stack_folder_name(&stack.lead_name),
+                reserved: false,
+                created_at: library.pictures[anchor].asset.uploaded_at,
+            });
+            let mut inside = place;
+            inside.push(stack_key(&stack.id));
+            layout.listings.insert(inside, Listing { folders: Vec::new(), assets: here });
+        }
+    }
 }
 
 /// Whether an album is one of the declared source albums: never a folder, never a finding.
@@ -425,12 +496,14 @@ pub enum Target {
     Pending(String),
 }
 
-/// Where a file put into a folder goes: its top folder, the tags it gets (the top folder's first), and its target.
+/// Where a file put into a folder goes: its top folder, the tags it gets (the top folder's first), its target, and the
+/// stack it joins (in a stack folder).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place<'a> {
     pub folder: &'a TopFolder,
     pub tags: Vec<String>,
     pub target: Target,
+    pub stack: Option<String>,
 }
 
 pub fn pending_key(name: &str) -> String {
@@ -438,13 +511,24 @@ pub fn pending_key(name: &str) -> String {
 }
 
 /// The place of the folder at `path`, if it is one of the tree's folders: a top folder, a declared value of each next
-/// level, and at most one album (a real or a pending one) at the end. `None` for the root and anything else.
+/// level, at most one album (a real or a pending one), and at most one stack at the end (not in a pending album, which
+/// holds nothing yet). `None` for the root and anything else.
 pub fn place_of<'a>(declaration: &'a Declaration, path: &[String]) -> Option<Place<'a>> {
     let (top, rest) = path.split_first()?;
     let folder = declaration.folders.iter().find(|folder| top_key(folder) == *top)?;
-    let mut place = Place { folder, tags: vec![folder.tag().to_owned()], target: Target::Folder };
+    let mut place = Place { folder, tags: vec![folder.tag().to_owned()], target: Target::Folder, stack: None };
     let mut after: Option<usize> = None;
     for part in rest {
+        if place.stack.is_some() {
+            return None;
+        }
+        if let Some(stack_id) = part.strip_prefix("s:") {
+            if matches!(place.target, Target::Pending(_)) {
+                return None;
+            }
+            place.stack = Some(stack_id.to_owned());
+            continue;
+        }
         if place.target != Target::Folder {
             return None;
         }
@@ -500,6 +584,7 @@ pub fn explain(declaration: &Declaration, path: &[String]) -> Vec<String> {
                 lines.push(format!("{kind}: tag {tag}"));
             }
             Some(("a", album_id)) => lines.push(format!("album {album_id}")),
+            Some(("s", stack_id)) => lines.push(format!("stack {stack_id}")),
             _ => {}
         }
     }
@@ -543,7 +628,7 @@ mod tests {
     }
 
     fn library(pictures: Vec<(String, Picture)>, albums: Vec<AlbumInfo>) -> Library {
-        Library { pictures: pictures.into_iter().collect(), albums, tags: Vec::new() }
+        Library { pictures: pictures.into_iter().collect(), albums, tags: Vec::new(), stacks: Vec::new() }
     }
 
     fn path(parts: &[&str]) -> Vec<String> {
@@ -842,5 +927,125 @@ levels = ["format", "resolution"]
     fn explain_names_the_tags_of_a_folder() {
         let lines = explain(&declaration(), &path(&["f:screenshots", "t:laptop", "t:2026"]));
         assert_eq!(lines, ["top folder screenshots: tag screenshots", "device: tag laptop", "year: tag 2026"]);
+    }
+
+    fn named(id: &str, minute: u32, name: &str, tags: &[&str]) -> (String, Picture) {
+        let (id, mut picture) = picture(id, minute, tags);
+        picture.asset.original_file_name = name.into();
+        (id, picture)
+    }
+
+    fn stack(id: &str, lead_name: &str, members: &[&str]) -> StackInfo {
+        StackInfo { id: id.into(), lead: members[0].into(), lead_name: lead_name.into(), members: members.iter().map(|id| id.to_string()).collect() }
+    }
+
+    fn stacked() -> Library {
+        // The lead was uploaded last: inside the folder it still comes first, as the numbering has it.
+        let pictures = vec![
+            named("s1", 30, "lake_mountains_1.jpg", &["photos", "family"]),
+            named("s2", 10, "lake_mountains_2.jpg", &["photos", "family"]),
+            named("s3", 20, "lake_mountains_3.jpg", &["photos", "family"]),
+            named("x", 5, "beach.jpg", &["photos", "family"]),
+        ];
+        let mut library = library(pictures, Vec::new());
+        library.stacks = vec![stack("st", "lake_mountains_1.jpg", &["s1", "s2", "s3"])];
+        library
+    }
+
+    #[test]
+    fn a_stack_is_one_folder_where_its_lead_shows_named_after_the_lead_and_holding_its_members_lead_first() {
+        let layout = build(&declaration(), &stacked());
+        assert_eq!(assets_at(&layout, &["f:photos", "t:family"]), ["x"], "the members do not show beside their folder");
+        let folder = layout.listings[&path(&["f:photos", "t:family"])].folders.iter().find(|folder| folder.key == "s:st").expect("the stack folder");
+        assert_eq!(folder.name, "lake_mountains");
+        assert!(!folder.reserved, "a clash with a file or an album marks it like any other name");
+        assert_eq!(assets_at(&layout, &["f:photos", "t:family", "s:st"]), ["s1", "s2", "s3"]);
+        assert_eq!(layout.paths_of("s2"), [path(&["f:photos", "t:family"])], "a member shows where its stack folder is");
+    }
+
+    #[test]
+    fn the_stack_folder_name_drops_the_extension_and_the_leads_number_only() {
+        for (lead, folder) in [("lake_mountains_1.jpg", "lake_mountains"), ("img_0001.jpg", "img_0001"), ("beach.jpg", "beach"), ("x_12.png", "x_12"), ("_1.jpg", "_1"), (".jpg", ".jpg")] {
+            assert_eq!(stack_folder_name(lead), folder, "{lead}");
+        }
+    }
+
+    #[test]
+    fn a_stack_folder_clashing_with_an_album_or_a_file_gets_the_clash_marker() {
+        let mut library = stacked();
+        library.albums.push(album("al", "lake_mountains", &[]));
+        library.pictures.insert("y".into(), named("y", 1, "lake_mountains", &["photos", "family"]).1);
+        let layout = build(&declaration(), &library);
+        let listing = &layout.listings[&path(&["f:photos", "t:family"])];
+        let shown = shown_listing(listing, &library);
+        let names = immich_mount_core::tree::extension_names(&shown, &HashMap::new());
+        let mut all: Vec<&str> = names.values().map(String::as_str).collect();
+        all.sort();
+        assert!(all.contains(&"lake_mountains_b"), "{all:?}");
+        assert!(all.contains(&"lake_mountains"), "{all:?}");
+    }
+
+    fn shown_listing(listing: &Listing, library: &Library) -> immich_mount_core::tree::ExtensionListing {
+        immich_mount_core::tree::ExtensionListing {
+            folders: listing.folders.clone(),
+            assets: listing.assets.iter().map(|id| library.pictures[id].asset.clone()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_stack_in_an_album_shows_inside_the_album_folder() {
+        let mut library = stacked();
+        library.albums.push(album("trip", "Trip", &["s1", "s2", "s3"]));
+        let layout = build(&declaration(), &library);
+        assert_eq!(assets_at(&layout, &["f:photos", "t:family", "a:trip"]), Vec::<String>::new());
+        assert_eq!(folder_names(&layout, &["f:photos", "t:family", "a:trip"]), ["lake_mountains"]);
+        assert_eq!(assets_at(&layout, &["f:photos", "t:family", "a:trip", "s:st"]), ["s1", "s2", "s3"]);
+        assert!(!layout.listings.contains_key(&path(&["f:photos", "t:family", "s:st"])), "not outside the album");
+    }
+
+    #[test]
+    fn without_its_lead_a_stack_shows_where_its_first_member_shown_is_and_without_members_not_at_all() {
+        let mut library = stacked();
+        library.pictures.remove("s1");
+        let layout = build(&declaration(), &library);
+        assert_eq!(assets_at(&layout, &["f:photos", "t:family", "s:st"]), ["s2", "s3"]);
+        assert_eq!(folder_names(&layout, &["f:photos", "t:family"])[2..], ["lake_mountains"], "the name stays the lead's");
+        library.pictures.remove("s2");
+        let layout = build(&declaration(), &library);
+        assert_eq!(assets_at(&layout, &["f:photos", "t:family", "s:st"]), ["s3"], "one left still shows in its folder, so a deletion file by file ends");
+        library.pictures.remove("s3");
+        let layout = build(&declaration(), &library);
+        assert!(!layout.listings.keys().any(|key| is_stack_path(key)));
+    }
+
+    #[test]
+    fn a_stack_folder_is_a_place_told_apart_from_an_album_by_its_key() {
+        let declaration = declaration();
+        let place = place_of(&declaration, &path(&["f:photos", "t:family", "s:st"])).unwrap();
+        assert_eq!((place.tags.as_slice(), &place.target, place.stack.as_deref()), (&["photos".to_owned(), "family".to_owned()][..], &Target::Folder, Some("st")));
+        let place = place_of(&declaration, &path(&["f:photos", "a:trip", "s:st"])).unwrap();
+        assert_eq!((&place.target, place.stack.as_deref()), (&Target::Album("trip".into()), Some("st")));
+        assert!(place_of(&declaration, &path(&["f:photos", "a:trip"])).unwrap().stack.is_none());
+        for refused in [&["f:photos", "p:new", "s:st"][..], &["f:photos", "s:st", "t:family"], &["f:photos", "s:st", "a:trip"], &["f:photos", "s:a", "s:b"], &["s:st"]] {
+            assert!(place_of(&declaration, &path(refused)).is_none(), "{refused:?}");
+        }
+        assert_eq!(explain(&declaration, &path(&["f:photos", "s:st"])).last().map(String::as_str), Some("stack st"));
+    }
+
+    #[test]
+    fn deleting_a_member_by_tag_trashes_it_when_it_would_show_nowhere_else() {
+        let pictures = vec![named("a", 1, "shot_1.png", &["screenshots", "laptop", "2026", "01"]), named("b", 2, "shot_2.png", &["screenshots", "laptop", "2026", "01"])];
+        let mut library = library(pictures, Vec::new());
+        library.stacks = vec![stack("st", "shot_1.png", &["a", "b"])];
+        let folder = path(&["f:screenshots", "t:laptop", "t:2026", "t:01", "s:st"]);
+        let plan = tag_removal(&declaration(), &library, &folder, "b").unwrap();
+        assert_eq!(plan.trash, ids(&["b"]));
+        assert!(plan.untag.is_empty());
+    }
+
+    #[test]
+    fn removing_a_tag_folder_counts_the_pictures_in_its_stack_folders() {
+        let plan = folder_removal(&declaration(), &stacked(), &path(&["f:photos", "t:family"])).unwrap();
+        assert_eq!(plan.trash, ids(&["s1", "s2", "s3", "x"]), "they would show nowhere else");
     }
 }

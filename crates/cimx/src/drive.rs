@@ -41,7 +41,8 @@ use serde::{Deserialize, Serialize};
 use crate::declaration::{Declaration, DeleteMode, DuplicateMode};
 use crate::gallery::{read_library, to_asset};
 use crate::layout::{
-    build, folder_removal, pending_key, pictures_under, place_of, shown_path, tag_key, tag_removal, tag_swap, AlbumInfo, Layout, Library, Picture, Place, Plan, Target,
+    build, folder_removal, pending_key, pictures_under, place_of, shown_path, stack_folder_name, tag_key, tag_removal, tag_swap, AlbumInfo, Layout, Library, Picture,
+    Place, Plan, StackInfo, Target,
 };
 
 /// How long a tag change waits at most for the Gallery's metadata and sidecar jobs.
@@ -252,6 +253,88 @@ fn with_member(album_id: &str, asset_id: &str) -> impl Fn(&mut Library) + Send +
 }
 
 /// Whether a file of this name is one desktops leave beside pictures: thrown away, never uploaded.
+/// One call to the Gallery that changes a stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StackCall {
+    /// Delete the stack; its members stay, unstacked.
+    Delete(String),
+    /// Make this member the stack's lead.
+    Lead(String, String),
+    /// Take this member, not the lead, out of the stack.
+    Remove(String, String),
+}
+
+/// The calls that take `asset_id` out of `stack`: a stack left with one member is deleted, and a lead leaving hands
+/// the lead to the next member first (the Gallery refuses to remove a stack's lead).
+fn leaving(stack: &StackInfo, asset_id: &str) -> Vec<StackCall> {
+    let rest: Vec<&String> = stack.members.iter().filter(|id| *id != asset_id).collect();
+    if rest.len() < 2 {
+        return vec![StackCall::Delete(stack.id.clone())];
+    }
+    let mut calls = Vec::new();
+    if stack.lead == asset_id {
+        calls.push(StackCall::Lead(stack.id.clone(), rest[0].clone()));
+    }
+    calls.push(StackCall::Remove(stack.id.clone(), asset_id.to_owned()));
+    calls
+}
+
+/// The members of `stack` with `asset_id` joined: the lead first, the others in their order, the new one last (it
+/// takes the next number).
+fn joined(stack: &StackInfo, asset_id: &str) -> Vec<String> {
+    let mut members = vec![stack.lead.clone()];
+    members.extend(stack.members.iter().filter(|id| **id != stack.lead && *id != asset_id).cloned());
+    members.push(asset_id.to_owned());
+    members
+}
+
+/// The lead's new file name when its stack folder is renamed to `name`: the lead's number and extension stay.
+fn renamed_lead(lead_name: &str, name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('/') || name.trim() != name || name.starts_with('.') {
+        return None;
+    }
+    let (stem, extension) = match lead_name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (lead_name, None),
+    };
+    let number = if stack_folder_name(lead_name) != stem { "_1" } else { "" };
+    Some(match extension {
+        Some(extension) => format!("{name}{number}.{extension}"),
+        None => format!("{name}{number}"),
+    })
+}
+
+/// The library with `asset_id` out of its stack, as [`leaving`] leaves it.
+fn without_stack_member(stack_id: &str, asset_id: &str) -> impl Fn(&mut Library) + Send + Sync + 'static {
+    let (stack_id, asset_id) = (stack_id.to_owned(), asset_id.to_owned());
+    move |library: &mut Library| {
+        let names: HashMap<String, String> = library.pictures.iter().map(|(id, picture)| (id.clone(), picture.asset.original_file_name.clone())).collect();
+        for stack in library.stacks.iter_mut().filter(|stack| stack.id == stack_id) {
+            stack.members.retain(|id| *id != asset_id);
+            if stack.lead == asset_id {
+                if let Some(next) = stack.members.first() {
+                    stack.lead = next.clone();
+                    stack.lead_name = names.get(next).cloned().unwrap_or_default();
+                }
+            }
+        }
+        library.stacks.retain(|stack| stack.members.len() >= 2);
+    }
+}
+
+/// The library with the stack `old` replaced by `stack` (a join makes the stack anew, under a new id).
+fn with_stack(old: &str, stack: StackInfo) -> impl Fn(&mut Library) + Send + Sync + 'static {
+    let old = old.to_owned();
+    move |library: &mut Library| {
+        library.stacks.retain(|existing| existing.id != old && existing.id != stack.id);
+        for existing in &mut library.stacks {
+            existing.members.retain(|id| !stack.members.contains(id));
+        }
+        library.stacks.retain(|existing| existing.members.len() >= 2);
+        library.stacks.push(stack.clone());
+    }
+}
+
 pub fn is_junk(name: &str) -> bool {
     name.starts_with("._") || ["desktop.ini", ".ds_store", "thumbs.db"].contains(&name.to_lowercase().as_str())
 }
@@ -520,7 +603,7 @@ impl Inner {
         }
         let declaration = self.declaration();
         let place = place_of(&declaration, path).ok_or(StoreError::NotHere)?;
-        if place.target != Target::Folder || name.starts_with('.') || name.trim() != name || name.is_empty() {
+        if place.target != Target::Folder || place.stack.is_some() || name.starts_with('.') || name.trim() != name || name.is_empty() {
             return Err(StoreError::NotHere);
         }
         let lowered = crate::case::lower(name);
@@ -626,6 +709,50 @@ impl Inner {
         let found = self.client.asset(asset_id).await?;
         let camera = crate::gallery::camera_of(&found);
         self.show(to_asset(found), camera, &place.tags, album);
+        if let Some(stack_id) = &place.stack {
+            self.join_stack(stack_id, asset_id).await?;
+        }
+        Ok(())
+    }
+
+    /// The stack of this id in the layout held, if any.
+    async fn stack(&self, stack_id: &str) -> Option<StackInfo> {
+        self.layout().await.library.stacks.iter().find(|stack| stack.id == stack_id).cloned()
+    }
+
+    /// Put the picture into the stack as its last member. The Gallery adds to no stack, so the stack is made anew with
+    /// the lead first, as [`crate::rename`] does; a picture in another stack leaves that one first.
+    async fn join_stack(&self, stack_id: &str, asset_id: &str) -> Result<(), immich_api::ApiError> {
+        let stack = self.stack(stack_id).await.ok_or_else(|| immich_api::ApiError::Protocol(format!("the stack {stack_id} is not in the library read")))?;
+        if stack.members.iter().any(|id| id == asset_id) {
+            return Ok(());
+        }
+        let other = self.layout().await.library.stacks.iter().find(|other| other.members.iter().any(|id| id == asset_id)).cloned();
+        if let Some(other) = other {
+            self.leave_stack(&other, asset_id).await?;
+        }
+        let members = joined(&stack, asset_id);
+        self.client.delete_stack(&stack.id).await?;
+        let made = self.client.create_stack(&members).await.inspect_err(|error| log::warn!("the stack of {} was taken apart to add {asset_id}, and making it again failed: {error}", stack.lead_name))?;
+        if made.primary_asset_id != stack.lead {
+            self.client.set_stack_primary(&made.id, &stack.lead).await?;
+        }
+        self.update(with_stack(&stack.id, StackInfo { id: made.id, lead: stack.lead.clone(), lead_name: stack.lead_name.clone(), members }));
+        Ok(())
+    }
+
+    /// Take the picture out of the stack, as [`leaving`] says.
+    async fn leave_stack(&self, stack: &StackInfo, asset_id: &str) -> Result<(), immich_api::ApiError> {
+        for call in leaving(stack, asset_id) {
+            match call {
+                StackCall::Delete(id) => self.client.delete_stack(&id).await?,
+                StackCall::Lead(id, lead) => {
+                    self.client.set_stack_primary(&id, &lead).await?;
+                }
+                StackCall::Remove(id, member) => self.client.remove_from_stack(&id, &member).await?,
+            }
+        }
+        self.update(without_stack_member(&stack.id, asset_id));
         Ok(())
     }
 
@@ -748,6 +875,18 @@ impl Inner {
             pending.retain(|album| !(album.parent == path[..path.len() - 1] && album.name == name));
             return self.keep_pending(&pending).map_err(|error| StoreError::LocalFile(error.to_string()));
         }
+        if let Some(stack_id) = last.strip_prefix("s:") {
+            // Its members deleted one by one (`rm -r`), the folder is gone already: nothing is left to do.
+            if !self.layout().await.layout.listings.contains_key(path) {
+                return Ok(());
+            }
+            self.needs_server("removing a folder")?;
+            // As an album folder: the stack goes, its pictures stay and show where their tags put them.
+            self.client.delete_stack(stack_id).await.map_err(|error| StoreError::Source(source_error(error)))?;
+            let stack_id = stack_id.to_owned();
+            self.update(move |library| library.stacks.retain(|stack| stack.id != stack_id));
+            return Ok(());
+        }
         self.needs_server("removing a folder")?;
         if let Some(album_id) = last.strip_prefix("a:") {
             self.client.delete_album(album_id).await.map_err(|error| StoreError::Source(source_error(error)))?;
@@ -800,6 +939,12 @@ impl Inner {
         let picture: BTreeSet<String> = [asset_id.to_owned()].into_iter().collect();
         let plan = tag_swap(&declaration, &built.library, from, to, &picture).ok_or(StoreError::NotHere)?;
         let fail = |error: immich_api::ApiError| StoreError::Source(source_error(error));
+        // Out of a stack folder into anything but the same stack: the picture leaves the stack.
+        if let Some(stack_id) = source.stack.as_ref().filter(|stack_id| target.stack.as_ref() != Some(*stack_id)) {
+            if let Some(stack) = built.library.stacks.iter().find(|stack| stack.id == *stack_id) {
+                self.leave_stack(stack, asset_id).await.map_err(fail)?;
+            }
+        }
         if let Target::Album(album_id) = &source.target {
             if target.target != source.target {
                 self.client.remove_assets_from_album(album_id, &[asset_id.to_owned()]).await.map_err(fail)?;
@@ -822,6 +967,9 @@ impl Inner {
                 self.update(with_member(&album_id, asset_id));
             }
             _ => {}
+        }
+        if let Some(stack_id) = target.stack.as_ref().filter(|stack_id| source.stack.as_ref() != Some(*stack_id)) {
+            self.join_stack(stack_id, asset_id).await.map_err(fail)?;
         }
         Ok(())
     }
@@ -854,6 +1002,18 @@ impl Inner {
         }
         self.needs_server("moving or renaming a folder")?;
         let built = self.layout().await;
+        if let Some(stack_id) = last.strip_prefix("s:") {
+            // In place only: the lead takes the name, by the rename of a picture (the helper's, where it is allowed).
+            let stack = built.library.stacks.iter().find(|stack| stack.id == stack_id).ok_or(StoreError::NotHere)?;
+            if !in_place || !built.library.pictures.contains_key(&stack.lead) {
+                return Err(StoreError::NotHere);
+            }
+            if clash_key(&stack_folder_name(&stack.lead_name)) == clash_key(name) {
+                return Ok(());
+            }
+            let lead_name = renamed_lead(&stack.lead_name, name).ok_or(StoreError::NotHere)?;
+            return self.rename_file(&stack.lead, &lead_name).await;
+        }
         if let Some(album_id) = last.strip_prefix("a:") {
             let album = built.library.albums.iter().find(|album| album.id == album_id).ok_or(StoreError::NotHere)?;
             if !in_place {
@@ -1121,7 +1281,7 @@ mod tests {
         };
         let picture = Picture { asset, camera: None, tags: ["photos".to_string()].into_iter().collect() };
         let album = AlbumInfo { id: "al".into(), name: name.into(), created_at: Utc::now(), foreign_owner: None, asset_ids: vec!["p1".into()] };
-        Library { pictures: [("p1".to_string(), picture)].into_iter().collect(), albums: vec![album], tags: Vec::new() }
+        Library { pictures: [("p1".to_string(), picture)].into_iter().collect(), albums: vec![album], tags: Vec::new(), stacks: Vec::new() }
     }
 
     #[test]
@@ -1445,5 +1605,210 @@ mod tests {
         std::fs::create_dir(state.join("cimx.prom")).unwrap();
         assert_eq!(drive.make_folder(&path(&["f:photos"]), "Other"), Ok("p:other".to_owned()));
         assert!(drive.list(&path(&["f:photos"])).await.unwrap().folders.iter().any(|folder| folder.key == "p:other"));
+    }
+
+    fn stack_info(id: &str, members: &[&str]) -> StackInfo {
+        StackInfo { id: id.into(), lead: members[0].into(), lead_name: "lake_1.jpg".into(), members: members.iter().map(|id| id.to_string()).collect() }
+    }
+
+    #[test]
+    fn leaving_a_stack_removes_the_member_hands_on_the_lead_or_deletes_a_stack_of_one() {
+        let three = stack_info("st", &["s1", "s2", "s3"]);
+        assert_eq!(leaving(&three, "s2"), [StackCall::Remove("st".into(), "s2".into())]);
+        assert_eq!(leaving(&three, "s1"), [StackCall::Lead("st".into(), "s2".into()), StackCall::Remove("st".into(), "s1".into())], "the Gallery refuses to remove a lead");
+        assert_eq!(leaving(&stack_info("st", &["s1", "s2"]), "s2"), [StackCall::Delete("st".into())]);
+        assert_eq!(joined(&three, "new"), ["s1", "s2", "s3", "new"], "a picture joining takes the next number");
+        assert_eq!(joined(&three, "s3"), ["s1", "s2", "s3"]);
+    }
+
+    #[test]
+    fn renaming_a_stack_folder_renames_its_lead_keeping_number_and_extension() {
+        assert_eq!(renamed_lead("lake_mountains_1.jpg", "alps").as_deref(), Some("alps_1.jpg"));
+        assert_eq!(renamed_lead("img_0001.jpg", "alps").as_deref(), Some("alps.jpg"));
+        assert_eq!(renamed_lead("noext_1", "alps").as_deref(), Some("alps_1"));
+        for refused in ["", ".hidden", "a/b", " alps"] {
+            assert_eq!(renamed_lead("lake_1.jpg", refused), None, "{refused:?}");
+        }
+    }
+
+    fn stacked_library() -> Library {
+        let mut library = library_with_album("Trip");
+        library.albums.clear();
+        for (id, name) in [("s1", "lake_1.jpg"), ("s2", "lake_2.jpg"), ("s3", "lake_3.jpg")] {
+            let mut picture = library.pictures["p1"].clone();
+            picture.asset.id = id.into();
+            picture.asset.original_file_name = name.into();
+            library.pictures.insert(id.into(), picture);
+        }
+        library.stacks = vec![stack_info("st", &["s1", "s2", "s3"])];
+        library
+    }
+
+    #[tokio::test]
+    async fn a_stack_folder_lists_its_members_and_takes_no_new_folder() {
+        let state = state();
+        let drive = drive(&state);
+        drive.hold(stacked_library());
+        let photos = drive.list(&path(&["f:photos"])).await.unwrap();
+        assert_eq!(picture_ids(&photos), ["p1"]);
+        assert!(photos.folders.iter().any(|folder| folder.key == "s:st" && folder.name == "lake"));
+        assert_eq!(picture_ids(&drive.list(&path(&["f:photos", "s:st"])).await.unwrap()), ["s1", "s2", "s3"]);
+        assert!(drive.takes_files(&path(&["f:photos", "s:st"])), "a picture put in joins the stack");
+        assert_eq!(drive.make_folder(&path(&["f:photos", "s:st"]), "inner"), Err(StoreError::NotHere), "no folder in a stack");
+        assert_eq!(drive.make_folder(&path(&["f:photos"]), "Party"), Ok("p:party".to_owned()), "a folder made beside a stack is an album");
+    }
+
+    #[tokio::test]
+    async fn a_picture_saved_into_a_stack_folder_offline_waits_with_its_stack_and_the_rest_is_refused() {
+        let state = state();
+        let drive = drive(&state);
+        drive.hold(stacked_library());
+        let file = state.join("lake_4.jpg");
+        std::fs::write(&file, b"not really a jpeg").unwrap();
+        let stack = path(&["f:photos", "s:st"]);
+        assert_eq!(drive.store(&stack, &file, "lake_4.jpg", Utc::now()).await, Ok(Stored::Queued));
+        let entry = std::fs::read_dir(state.join("outbox")).unwrap().flatten().find(|entry| entry.file_name().to_string_lossy().ends_with(".json")).unwrap();
+        let kept: Waiting = serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
+        assert_eq!(kept.path, stack, "sent later into the same stack");
+        drive.connection(false);
+        let offline = |what: &str| Err(StoreError::Source(SourceError::Offline(format!("{what} needs the server"))));
+        assert_eq!(drive.move_file(&stack, "s2", &path(&["f:photos"])).await, offline("moving a picture"));
+        assert_eq!(drive.remove(&stack, "s2").await, offline("deleting a picture"));
+        assert_eq!(drive.remove_folder(&stack).await, offline("removing a folder"));
+        assert_eq!(drive.move_folder(&stack, &path(&["f:photos"]), "alps").await, offline("moving or renaming a folder"));
+        assert_eq!(picture_ids(&drive.list(&stack).await.unwrap()), ["s1", "s2", "s3"], "nothing changed");
+    }
+
+    /// A server that answers the calls on stacks, the trash and the helper's renames as the Gallery does, refuses the
+    /// rest (500), and keeps each request's first line and body, in order.
+    async fn answering_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let kept = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let kept = kept.clone();
+                tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (head, body) = loop {
+                        let count = stream.read(&mut chunk).await.unwrap_or(0);
+                        if count == 0 {
+                            return;
+                        }
+                        received.extend_from_slice(&chunk[..count]);
+                        if let Some(end) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&received[..end]).into_owned();
+                            let length: usize = head.to_lowercase().lines().find_map(|line| line.strip_prefix("content-length:")).and_then(|value| value.trim().parse().ok()).unwrap_or(0);
+                            if received.len() >= end + 4 + length {
+                                break (head, String::from_utf8_lossy(&received[end + 4..end + 4 + length]).into_owned());
+                            }
+                        }
+                    };
+                    let line = head.lines().next().unwrap_or_default().to_owned();
+                    let mut words = line.split_whitespace();
+                    let (method, target) = (words.next().unwrap_or_default().to_owned(), words.next().unwrap_or_default().to_owned());
+                    kept.lock().unwrap().push(format!("{method} {target} {body}"));
+                    let stack = |id: &str| format!(r#"{{"id":"{id}","primaryAssetId":"s1","assets":[]}}"#);
+                    let (status, answer) = match (method.as_str(), target.as_str()) {
+                        ("POST", "/api/stacks") => ("201 Created", stack("made")),
+                        ("PUT", path) if path.starts_with("/api/stacks/") => ("200 OK", stack(path.trim_start_matches("/api/stacks/"))),
+                        ("DELETE", path) if path.starts_with("/api/stacks") || path == "/api/assets" => ("204 No Content", String::new()),
+                        ("POST", "/rename") => ("202 Accepted", "{}".to_owned()),
+                        _ => ("500 Internal Server Error", "{}".to_owned()),
+                    };
+                    let response = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (address, requests)
+    }
+
+    fn heard(requests: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        requests.lock().unwrap().iter().filter(|request| request.contains("/stacks") || request.contains("/api/assets ") || request.contains("/rename")).cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn moving_a_member_out_takes_it_out_of_the_stack_and_it_shows_where_it_lands() {
+        let (server, requests) = answering_server().await;
+        let state = state();
+        let drive = drive_at(&server, &state);
+        drive.hold(stacked_library());
+        let (stack, photos) = (path(&["f:photos", "s:st"]), path(&["f:photos"]));
+        drive.move_file(&stack, "s3", &photos).await.unwrap();
+        assert_eq!(heard(&requests), ["DELETE /api/stacks/st/assets/s3 "]);
+        assert_eq!(picture_ids(&drive.list(&photos).await.unwrap()), ["p1", "s3"]);
+        assert_eq!(picture_ids(&drive.list(&stack).await.unwrap()), ["s1", "s2"]);
+        // The lead leaving hands the lead on first; the stack's folder takes the new lead's name.
+        requests.lock().unwrap().clear();
+        drive.hold(stacked_library());
+        drive.move_file(&stack, "s1", &photos).await.unwrap();
+        assert_eq!(heard(&requests), [r#"PUT /api/stacks/st {"primaryAssetId":"s2"}"#, "DELETE /api/stacks/st/assets/s1 "]);
+        assert!(drive.list(&photos).await.unwrap().folders.iter().any(|folder| folder.key == "s:st" && folder.name == "lake_2"));
+        // Two left: one leaving ends the stack; the other shows as a plain picture too.
+        requests.lock().unwrap().clear();
+        drive.move_file(&stack, "s2", &photos).await.unwrap();
+        assert_eq!(heard(&requests), ["DELETE /api/stacks/st "]);
+        let listed = drive.list(&photos).await.unwrap();
+        assert!(listed.folders.iter().all(|folder| !folder.key.starts_with("s:")));
+        assert_eq!(picture_ids(&listed), ["p1", "s1", "s2", "s3"]);
+    }
+
+    #[tokio::test]
+    async fn moving_a_picture_into_a_stack_folder_adds_it_as_the_last_member() {
+        let (server, requests) = answering_server().await;
+        let state = state();
+        let drive = drive_at(&server, &state);
+        drive.hold(stacked_library());
+        drive.move_file(&path(&["f:photos"]), "p1", &path(&["f:photos", "s:st"])).await.unwrap();
+        assert_eq!(heard(&requests), ["DELETE /api/stacks/st ", r#"POST /api/stacks {"assetIds":["s1","s2","s3","p1"]}"#]);
+        let photos = drive.list(&path(&["f:photos"])).await.unwrap();
+        assert!(picture_ids(&photos).is_empty());
+        assert!(photos.folders.iter().any(|folder| folder.key == "s:made" && folder.name == "lake"), "made anew under the id the Gallery gave");
+        assert_eq!(picture_ids(&drive.list(&path(&["f:photos", "s:made"])).await.unwrap()), ["s1", "s2", "s3", "p1"]);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_member_trashes_it_and_removing_the_stack_folder_keeps_the_pictures() {
+        let (server, requests) = answering_server().await;
+        let state = state();
+        let drive = drive_at(&server, &state);
+        drive.hold(stacked_library());
+        let stack = path(&["f:photos", "s:st"]);
+        drive.remove(&stack, "s2").await.unwrap();
+        assert_eq!(heard(&requests), [r#"DELETE /api/assets {"ids":["s2"],"force":false}"#], "to the trash, never purged");
+        assert_eq!(picture_ids(&drive.list(&stack).await.unwrap()), ["s1", "s3"]);
+        requests.lock().unwrap().clear();
+        drive.remove_folder(&stack).await.unwrap();
+        assert_eq!(heard(&requests), ["DELETE /api/stacks/st "], "as an album folder: the stack goes, its pictures stay");
+        assert_eq!(picture_ids(&drive.list(&path(&["f:photos"])).await.unwrap()), ["p1", "s1", "s3"]);
+        // File by file: the last member deleted takes the folder with it, and removing it then is no error.
+        drive.hold(stacked_library());
+        requests.lock().unwrap().clear();
+        for member in ["s1", "s2", "s3"] {
+            drive.remove(&stack, member).await.unwrap();
+        }
+        assert!(drive.list(&stack).await.is_err());
+        assert_eq!(drive.remove_folder(&stack).await, Ok(()));
+        assert_eq!(heard(&requests).len(), 3, "three pictures to the trash, nothing else: {:?}", heard(&requests));
+    }
+
+    #[tokio::test]
+    async fn renaming_a_stack_folder_renames_its_lead_through_the_helper_and_only_in_place() {
+        let (server, requests) = answering_server().await;
+        let state = state();
+        let drive = drive_at(&server, &state);
+        drive.hold(stacked_library());
+        let stack = path(&["f:photos", "s:st"]);
+        assert!(matches!(drive.move_folder(&stack, &path(&["f:photos"]), "alps").await, Err(StoreError::Refused(_))), "no helper, no rename");
+        let _ = drive.inner.renamer.set(server.clone());
+        drive.move_folder(&stack, &path(&["f:photos"]), "Alps").await.unwrap();
+        assert_eq!(heard(&requests), [r#"POST /rename {"id":"s1","name":"alps_1.jpg"}"#]);
+        assert_eq!(drive.move_folder(&stack, &path(&["f:photos"]), "lake").await, Ok(()), "the same name changes nothing");
+        assert_eq!(drive.move_folder(&stack, &path(&["f:screenshots"]), "lake").await, Err(StoreError::NotHere), "a stack folder is not moved");
+        assert_eq!(heard(&requests).len(), 1);
     }
 }

@@ -244,6 +244,73 @@ async fn deleting_moving_and_renaming_change_tags_or_trash_as_declared() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
+async fn a_stack_is_a_folder_that_takes_pictures_in_lets_them_out_and_goes_as_an_album_folder_does() {
+    let client = client();
+    let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let pics = format!("cxk{run}");
+    let declaration = Declaration::parse(&format!("[[folders]]\nname = \"{pics}\"\n")).unwrap();
+    let state = std::env::temp_dir().join(format!("cimx-contract-stacks-{run}"));
+    let drive = Drive::new(declaration.clone(), client.clone(), &state).unwrap();
+    let folder = vec![top_key(&declaration.folders[0])];
+    let now = chrono::Utc::now();
+    let base = format!("cxl{run}");
+    let mut names = Vec::new();
+    for number in 1..=4 {
+        let name = format!("{base}_{number}.png");
+        assert_eq!(drive.store(&folder, &unique_png(&format!("{run}-stack-{number}")), &name, now).await, Ok(Stored::Placed));
+        names.push(name);
+    }
+    cimx::gallery::wait_for_metadata(&client, std::time::Duration::from_secs(120)).await;
+    let library = read_library(&client, false).await.unwrap();
+    let id_of = |name: &str| library.pictures.iter().find(|(_, picture)| picture.asset.original_file_name == name).map(|(id, _)| id.clone()).unwrap();
+    let [lead, second, third, fourth]: [String; 4] = names.iter().map(|name| id_of(name)).collect::<Vec<_>>().try_into().unwrap();
+    client.create_stack(&[lead.clone(), second.clone(), third.clone()]).await.unwrap();
+    let stack_of = |library: &cimx::layout::Library, member: &str| library.stacks.iter().find(|stack| stack.members.iter().any(|id| id == member)).cloned();
+
+    // Shown: one folder named after the lead, the members inside, the lead first; the fourth beside it.
+    assert!(drive.read_now().await);
+    let listed = drive.list(&folder).await.unwrap();
+    let stack_folder = listed.folders.iter().find(|entry| entry.key.starts_with("s:")).expect("a stack folder").clone();
+    assert_eq!(stack_folder.name, base);
+    assert_eq!(listed.assets.iter().map(|asset| asset.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&fourth));
+    let inside = [folder.clone(), vec![stack_folder.key.clone()]].concat();
+    assert_eq!(drive.list(&inside).await.unwrap().assets.first().map(|asset| asset.id.clone()), Some(lead.clone()));
+
+    // Moved in: it joins as the last member, the lead stays.
+    drive.move_file(&folder, &fourth, &inside).await.unwrap();
+    let library = read_library(&client, false).await.unwrap();
+    let stack = stack_of(&library, &fourth).expect("the fourth is stacked");
+    assert_eq!((stack.lead.as_str(), stack.members.len()), (lead.as_str(), 4));
+
+    // Moved out: it leaves the stack and shows beside it. The lead leaving hands the lead on.
+    assert!(drive.read_now().await);
+    let inside = [folder.clone(), vec![format!("s:{}", stack.id)]].concat();
+    drive.move_file(&inside, &third, &folder).await.unwrap();
+    drive.move_file(&inside, &lead, &folder).await.unwrap();
+    let library = read_library(&client, false).await.unwrap();
+    assert!(stack_of(&library, &third).is_none() && stack_of(&library, &lead).is_none());
+    let stack = stack_of(&library, &second).expect("two are left");
+    assert_eq!(stack.members.len(), 2);
+    assert_ne!(stack.lead, lead);
+
+    // A member deleted goes to the trash; removing the folder ends the stack and keeps the rest.
+    assert!(drive.read_now().await);
+    let inside = [folder.clone(), vec![format!("s:{}", stack.id)]].concat();
+    drive.remove(&inside, &fourth).await.unwrap();
+    drive.remove_folder(&inside).await.unwrap();
+    let library = read_library(&client, false).await.unwrap();
+    assert!(!library.pictures.contains_key(&fourth), "trashed");
+    assert!(library.pictures.contains_key(&second) && stack_of(&library, &second).is_none());
+    assert_eq!(build(&declaration, &library).paths_of(&second), std::slice::from_ref(&folder));
+
+    client.delete_assets(&[lead, second, third], false).await.unwrap();
+    for tag in client.tags().await.unwrap().into_iter().filter(|tag| tag.value == pics) {
+        client.delete_tag(&tag.id).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
 async fn the_keeper_tags_by_rules_fills_complete_folders_and_places_strays_and_its_workflows_are_declared() {
     let client = client();
     let run = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());

@@ -10,7 +10,7 @@ use immich_api::{ApiError, AssetQuery, Client, Visibility};
 use immich_mount_core::model::Asset;
 
 use crate::declaration::Declaration;
-use crate::layout::{AlbumInfo, Library, Picture};
+use crate::layout::{AlbumInfo, Library, Picture, StackInfo};
 
 /// The largest page Immich serves.
 const PAGE_SIZE: u32 = 1000;
@@ -82,6 +82,7 @@ pub async fn read_library(client: &Client, everything: bool) -> Result<Library, 
         .try_collect()
         .await?;
     let all = if everything { search(client, AssetQuery::default()).await? } else { Vec::new() };
+    let stacks = client.stacks(None).await?;
 
     let mut library = Library { tags: tag_list, ..Library::default() };
     for asset in all {
@@ -106,7 +107,18 @@ pub async fn read_library(client: &Client, everything: bool) -> Result<Library, 
         library.albums.push(AlbumInfo { id: album.id, name: crate::case::lower(&album.name), created_at: album.created_at, foreign_owner, asset_ids });
     }
     library.albums.sort_by(|left, right| left.name.cmp(&right.name).then_with(|| left.id.cmp(&right.id)));
+    library.stacks = stacks.into_iter().map(stack_info).collect();
+    library.stacks.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(library)
+}
+
+/// A stack as the layout needs it: the lead first, then the other members in the Gallery's order (the order the
+/// naming numbers them in).
+pub(crate) fn stack_info(stack: immich_api::Stack) -> StackInfo {
+    let lead_name = stack.assets.iter().find(|asset| asset.id == stack.primary_asset_id).map(|asset| asset.original_file_name.clone()).unwrap_or_default();
+    let mut members = vec![stack.primary_asset_id.clone()];
+    members.extend(stack.assets.into_iter().map(|asset| asset.id).filter(|id| *id != stack.primary_asset_id));
+    StackInfo { id: stack.id, lead: stack.primary_asset_id, lead_name, members }
 }
 
 fn library_entry(library: &mut Library, (asset, camera): Found) {
