@@ -338,7 +338,7 @@ themselves, so a reporter needs no call, as `cimx.prom` in their state folders (
 
 | Written by | Into | When | Series |
 |---|---|---|---|
-| The drive | Its state folder | The connection changes, a save is queued, sent or refused, the empty albums change | `cimx_drive_online`, `cimx_outbox_waiting`, `cimx_outbox_failed`, `cimx_uploads_failed`, `cimx_pending_albums` |
+| The drive | Its state folder | The connection changes, a save is queued, sent or refused, the empty albums change, a library it has read is laid out | `cimx_drive_online`, `cimx_outbox_waiting`, `cimx_outbox_failed`, `cimx_uploads_failed`, `cimx_pending_albums`, `cimx_hunt_findings{fault="..."}` (the hunt's counts by fault, once a library has been read) |
 | The helper (`cimx keep --serve --describe DIR`) | `DIR` | After each pass | `cimx_describe_units_used`, `cimx_describe_units_ceiling`, `cimx_renames_in_flight` (of its `--renames` folder, when it has one) |
 
 Each writes only what it knows, so the two files never carry the same series. A file holds the state as of the last
