@@ -157,7 +157,7 @@ async fn saving_into_folders_tags_refuses_or_adds_duplicates_and_makes_albums() 
     let id_named = |wanted: &str| library.pictures.iter().find(|(_, picture)| picture.asset.original_file_name == wanted).map(|(id, _)| id.clone()).unwrap();
     let first_id = id_named(&name);
     assert_eq!(layout.paths_of(&first_id), [pics_only.clone(), deep.clone()]);
-    let album = library.albums.iter().find(|album| album.name == album_name).expect("the album was made");
+    let album = library.albums.iter().find(|album| album.name == cimx::case::lower(&album_name)).expect("the album was made (names are read in lower case)");
     let second_id = id_named(&format!("second-{run}.png"));
     assert_eq!(album.asset_ids.len(), 1);
     assert_eq!(album.asset_ids[0], second_id);
