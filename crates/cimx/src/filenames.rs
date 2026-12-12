@@ -64,14 +64,15 @@ pub struct Planned {
     pub new: String,
 }
 
-/// The new file name: the composed name, a stack member's number, the old file's extension in lower case.
+/// The new file name, in lower case: the composed name, a stack member's number, the old file's extension.
 pub fn file_name(name: &str, number: Option<usize>, old: &str) -> String {
     let extension = Path::new(old).extension().map(|extension| extension.to_string_lossy().to_lowercase()).unwrap_or_default();
     let base = match number {
         Some(number) => format!("{name}_{number}"),
         None => name.to_owned(),
     };
-    if extension.is_empty() { base } else { format!("{base}.{extension}") }
+    let name = if extension.is_empty() { base } else { format!("{base}.{extension}") };
+    crate::case::lower(&name)
 }
 
 /// The files to rename: every described picture whose file name a machine made and whose composed name differs.

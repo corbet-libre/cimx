@@ -58,11 +58,15 @@ fn to_asset_ref(asset: &immich_api::Asset) -> Asset {
 pub async fn read_library(client: &Client, everything: bool) -> Result<Library, ApiError> {
     let me = client.me().await.ok().map(|me| me.id);
     let tags = client.tags().await?;
-    let tag_list: Vec<(String, String)> = tags.iter().map(|tag| (tag.id.clone(), tag.value.clone())).collect();
+    // Names are read in lower case: twins that differ only by case are one tag and one album name in the tree. Of
+    // twins, the one already in lower case comes last, so a map built from the list keeps it.
+    let mut tag_list: Vec<(String, String)> = tags.iter().map(|tag| (tag.id.clone(), tag.value.clone())).collect();
+    tag_list.sort_by_key(|(_, value)| *value == crate::case::lower(value));
+    let tag_list: Vec<(String, String)> = tag_list.into_iter().map(|(id, value)| (id, crate::case::lower(&value))).collect();
     let tagged: Vec<(String, Vec<Found>)> = futures_util::stream::iter(tags)
         .map(|tag| async move {
             let query = AssetQuery { tag_ids: Some(vec![tag.id]), ..AssetQuery::default() };
-            Ok::<_, ApiError>((tag.value, search(client, query).await?))
+            Ok::<_, ApiError>((crate::case::lower(&tag.value), search(client, query).await?))
         })
         .buffer_unordered(PARALLEL)
         .try_collect()
@@ -99,7 +103,7 @@ pub async fn read_library(client: &Client, everything: bool) -> Result<Library, 
             (Some(owner), Some(me)) if owner.id != *me => Some(owner.email.clone()),
             _ => None,
         };
-        library.albums.push(AlbumInfo { id: album.id, name: album.name, created_at: album.created_at, foreign_owner, asset_ids });
+        library.albums.push(AlbumInfo { id: album.id, name: crate::case::lower(&album.name), created_at: album.created_at, foreign_owner, asset_ids });
     }
     library.albums.sort_by(|left, right| left.name.cmp(&right.name).then_with(|| left.id.cmp(&right.id)));
     Ok(library)
@@ -111,7 +115,7 @@ fn library_entry(library: &mut Library, (asset, camera): Found) {
 
 /// The declared tags Immich does not have yet, in the declaration's order.
 pub async fn missing_tags(client: &Client, declaration: &Declaration) -> Result<Vec<String>, ApiError> {
-    let existing: HashSet<String> = client.tags().await?.into_iter().map(|tag| tag.value).collect();
+    let existing: HashSet<String> = client.tags().await?.into_iter().map(|tag| crate::case::lower(&tag.value)).collect();
     Ok(declaration.tags().into_iter().filter(|tag| !existing.contains(tag)).collect())
 }
 
@@ -129,10 +133,10 @@ pub async fn add_tags(client: &Client, plan: &crate::layout::Plan) -> Result<(),
     if plan.tag.is_empty() {
         return Ok(());
     }
-    let mut ids: std::collections::HashMap<String, String> = client.tags().await?.into_iter().map(|tag| (tag.value, tag.id)).collect();
+    let mut ids = crate::case::ids_by_lower_value(client.tags().await?.into_iter().map(|tag| (tag.value, tag.id)));
     let missing: Vec<String> = plan.tag.keys().filter(|tag| !ids.contains_key(*tag)).cloned().collect();
     if !missing.is_empty() {
-        ids.extend(client.upsert_tags(&missing).await?.into_iter().map(|tag| (tag.value, tag.id)));
+        ids.extend(client.upsert_tags(&missing).await?.into_iter().map(|tag| (crate::case::lower(&tag.value), tag.id)));
     }
     // Every picture gets all its new tags in one call: the Gallery writes a picture's sidecar after each change and
     // reads it back, so a second change to the same picture while that runs can be lost. Pictures with the same new

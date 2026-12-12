@@ -262,7 +262,7 @@ pub fn build(declaration: &Declaration, library: &Library) -> Layout {
 
 /// Whether an album is one of the declared source albums: never a folder, never a finding.
 pub fn is_source(declaration: &Declaration, album: &AlbumInfo) -> bool {
-    declaration.source_albums.iter().any(|source| source.album == album.name)
+    declaration.source_albums.iter().any(|source| crate::case::same(&source.album, &album.name))
 }
 
 /// The declared folders below `path`, whose deepest tag is of level `after`: every value of the next level (with

@@ -490,7 +490,29 @@ impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
 
     /// Find one entry of a folder by name.
     pub async fn lookup(&self, parent: &NodeKey, name: &str) -> Result<Option<Entry>, SourceError> {
-        Ok(self.list(parent).await?.into_iter().find(|entry| entry.name == name))
+        let entries = self.list(parent).await?;
+        Ok(self.named_entry(parent, entries, name))
+    }
+
+    /// The entry of `parent`'s listing that `name` means. A name matches exactly. In the folders an extension lays
+    /// out, names that differ only by case are one name, and a name the extension sends elsewhere (an alias, such as
+    /// the folder an operating system makes for its screenshots) means the folder it names.
+    pub fn named_entry(&self, parent: &NodeKey, entries: Vec<Entry>, name: &str) -> Option<Entry> {
+        let path: &[String] = match (parent, &self.extension) {
+            (NodeKey::Root, Some(_)) => &[],
+            (NodeKey::Extension(path), Some(_)) => path,
+            _ => return entries.into_iter().find(|entry| entry.name == name),
+        };
+        let wanted = clash_key(name);
+        let index = entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .or_else(|| entries.iter().position(|entry| clash_key(&entry.name) == wanted))
+            .or_else(|| {
+                let target = clash_key(&self.extension.as_ref()?.alias(path, name)?);
+                entries.iter().position(|entry| clash_key(&entry.name) == target)
+            })?;
+        entries.into_iter().nth(index)
     }
 
     /// The key of the item a link names, where this mount shows it (ROADMAP.md, "Show in Immich Mount"); `None` where
@@ -599,7 +621,7 @@ impl<Source: LibrarySource, Names: NameMemory> Tree<Source, Names> {
                 Some(entries) => entries,
                 None => self.list(&node).await?,
             };
-            match entries.into_iter().find(|entry| entry.name == *name) {
+            match self.named_entry(&node, entries, name) {
                 Some(entry) => node = entry.node,
                 None => return Ok(None),
             }
@@ -904,6 +926,11 @@ pub trait TreeExtension: Send + Sync {
     fn takes_files(&self, _path: &[String]) -> bool {
         false
     }
+    /// The name of the folder that `name`, asked for in the folder at `path` and not found there, means instead (an
+    /// alias), if any.
+    fn alias(&self, _path: &[String], _name: &str) -> Option<String> {
+        None
+    }
     /// Whether a file of this name is accepted and thrown away unread (the files desktops leave beside pictures).
     fn swallows(&self, _name: &str) -> bool {
         false
@@ -1118,6 +1145,21 @@ mod tests {
         fn forget(&self) {
             self.forgotten.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+        fn alias(&self, path: &[String], name: &str) -> Option<String> {
+            (path.is_empty() && name == "Camera Roll").then(|| "top".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn in_an_extension_a_name_is_found_without_case_and_an_alias_means_its_folder() {
+        let tree = tree(FakeLibrary::default(), Config::from_toml("").unwrap()).with_extension(Arc::new(OneFolder { forgotten: Default::default() }));
+        let top = NodeKey::Extension(vec!["top".into()]);
+        for name in ["Top", "top", "TOP", "Camera Roll"] {
+            assert_eq!(tree.lookup(&NodeKey::Root, name).await.unwrap().map(|entry| entry.node), Some(top.clone()), "{name}");
+        }
+        assert!(tree.lookup(&NodeKey::Root, "Saved Pictures").await.unwrap().is_none(), "no alias: not there");
+        assert_eq!(tree.key_at(&["top", "PHOTO.JPG"]).await.unwrap(), Some(NodeKey::Extension(vec!["top".into(), "inner".into()])), "the exact name first, then without case");
+        assert!(tree.lookup(&top, "Camera Roll").await.unwrap().is_none(), "the extension sends only names at the root");
     }
 
     #[tokio::test]

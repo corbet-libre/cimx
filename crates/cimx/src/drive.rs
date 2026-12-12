@@ -516,6 +516,8 @@ impl Inner {
         if place.target != Target::Folder || name.starts_with('.') || name.trim() != name || name.is_empty() {
             return Err(StoreError::NotHere);
         }
+        let lowered = crate::case::lower(name);
+        let name = lowered.as_str();
         let wanted = clash_key(name);
         let mut taken: Vec<String> = Vec::new();
         match self.fresh() {
@@ -552,6 +554,10 @@ impl Inner {
             if let Ok(asset) = self.client.asset(old).await {
                 upload_name = asset.original_file_name;
             }
+        }
+        // A new picture gets its name in lower case; a new version keeps the name the picture has.
+        if earlier.is_none() {
+            upload_name = crate::case::lower(&upload_name);
         }
         let name = upload_name.as_str();
         let uploaded = match self.uploader.upload(file, name, modified).await {
@@ -594,7 +600,7 @@ impl Inner {
     fn named(&self, path: &[String], name: &str) -> Option<String> {
         let built = self.held()?;
         let listing = built.layout.listings.get(path)?;
-        listing.assets.iter().find(|id| built.library.pictures.get(*id).is_some_and(|picture| picture.asset.original_file_name == name)).cloned()
+        listing.assets.iter().find(|id| built.library.pictures.get(*id).is_some_and(|picture| crate::case::same(&picture.asset.original_file_name, name))).cloned()
     }
 
     /// Give the picture the place's tags and album, and show it in the layout at once.
@@ -642,10 +648,10 @@ impl Inner {
         if let Some(ids) = known(&self.tag_ids.lock().expect("tag lock")) {
             return Ok(ids);
         }
-        let mut found: HashMap<String, String> = self.client.tags().await?.into_iter().map(|tag| (tag.value, tag.id)).collect();
+        let mut found: HashMap<String, String> = crate::case::ids_by_lower_value(self.client.tags().await?.into_iter().map(|tag| (tag.value, tag.id)));
         let missing: Vec<String> = tags.iter().filter(|tag| !found.contains_key(*tag)).cloned().collect();
         if !missing.is_empty() {
-            found.extend(self.client.upsert_tags(&missing).await?.into_iter().map(|tag| (tag.value, tag.id)));
+            found.extend(self.client.upsert_tags(&missing).await?.into_iter().map(|tag| (crate::case::lower(&tag.value), tag.id)));
         }
         let mut ids = self.tag_ids.lock().expect("tag lock");
         *ids = found;
@@ -755,6 +761,8 @@ impl Inner {
     /// and refused while no helper is set or it cannot be reached, so nothing is left half done.
     async fn rename_file(&self, asset_id: &str, name: &str) -> Result<(), StoreError> {
         self.needs_server("renaming a picture")?;
+        let lowered = crate::case::lower(name);
+        let name = lowered.as_str();
         let Some(address) = self.renamer.get() else {
             return Err(StoreError::Refused("renaming a picture needs the cimx helper (setting layout.renamer)".to_owned()));
         };
@@ -818,6 +826,8 @@ impl Inner {
     async fn move_folder(&self, from: &[String], parent: &[String], name: &str) -> Result<(), StoreError> {
         let declaration = self.declaration();
         let (last, from_parent) = from.split_last().ok_or(StoreError::NotHere)?;
+        let lowered = crate::case::lower(name);
+        let name = lowered.as_str();
         let in_place = from_parent == parent;
         let fail = |error: immich_api::ApiError| StoreError::Source(source_error(error));
         if let Some(old) = last.strip_prefix("p:") {
@@ -886,6 +896,8 @@ impl Inner {
     /// Rename a declared tag in Immich. The drives follow it by its id; the declaration itself is changed by its
     /// keeper: the change it needs is logged and written to `declaration.proposed.toml` in this drive's state.
     async fn rename_tag(&self, value: &str, name: &str) -> Result<(), StoreError> {
+        let lowered = crate::case::lower(name);
+        let name = lowered.as_str();
         if name == value {
             return Ok(());
         }
@@ -1009,6 +1021,12 @@ impl TreeExtension for Drive {
         self.inner.replacing.lock().expect("replacing lock").insert((path.to_vec(), name.to_owned()), asset_id.to_owned());
     }
 
+    fn alias(&self, path: &[String], name: &str) -> Option<String> {
+        // Only at the root: an operating system's own folder in the Pictures folder is a folder of the root.
+        let declaration = self.inner.declaration();
+        path.is_empty().then(|| crate::case::alias_of(&declaration.aliases(), name).map(str::to_owned)).flatten()
+    }
+
     fn swallows(&self, name: &str) -> bool {
         is_junk(name)
     }
@@ -1126,20 +1144,21 @@ mod tests {
         let state = state();
         let drive = drive(&state);
         drive.hold(library_with_album("Trip"));
-        assert_eq!(drive.make_folder(&path(&["f:photos"]), "Party"), Ok("p:Party".to_owned()));
+        assert_eq!(drive.make_folder(&path(&["f:photos"]), "Party"), Ok("p:party".to_owned()));
+        assert_eq!(drive.make_folder(&path(&["f:photos"]), "PARTY"), Err(StoreError::Exists), "a name made in upper case is the lower-case folder made already");
         assert_eq!(drive.make_folder(&path(&["f:photos"]), "party"), Err(StoreError::Exists), "names clash without case");
         assert_eq!(drive.make_folder(&path(&["f:photos"]), "TRIP"), Err(StoreError::Exists), "an album is there");
         assert_eq!(drive.make_folder(&path(&["f:screenshots"]), "Laptop"), Err(StoreError::Exists), "a declared tag folder is there");
         assert_eq!(drive.make_folder(&[], "new"), Err(StoreError::NotHere), "top folders come from the declaration");
-        assert_eq!(drive.make_folder(&path(&["f:photos", "p:Party"]), "inner"), Err(StoreError::NotHere), "no album in an album");
+        assert_eq!(drive.make_folder(&path(&["f:photos", "p:party"]), "inner"), Err(StoreError::NotHere), "no album in an album");
         assert_eq!(drive.make_folder(&path(&["f:photos"]), ".hidden"), Err(StoreError::NotHere));
         let listed = drive.list(&path(&["f:photos"])).await.unwrap();
-        assert_eq!(listed.folders.iter().map(|folder| folder.name.as_str()).collect::<Vec<_>>(), ["family", "travel", "2025", "2026", "Trip", "Party"]);
-        assert!(drive.list(&path(&["f:photos", "p:Party"])).await.unwrap().folders.is_empty());
+        assert_eq!(listed.folders.iter().map(|folder| folder.name.as_str()).collect::<Vec<_>>(), ["family", "travel", "2025", "2026", "Trip", "party"]);
+        assert!(drive.list(&path(&["f:photos", "p:party"])).await.unwrap().folders.is_empty());
         // Kept on this host across a restart.
         let again = self::drive(&state);
         again.hold(Library::default());
-        assert!(again.list(&path(&["f:photos"])).await.unwrap().folders.iter().any(|folder| folder.key == "p:Party"));
+        assert!(again.list(&path(&["f:photos"])).await.unwrap().folders.iter().any(|folder| folder.key == "p:party"));
         again.connection(false);
         assert!(matches!(again.make_folder(&path(&["f:photos"]), "Later"), Err(StoreError::Source(SourceError::Offline(_)))));
     }
@@ -1343,7 +1362,7 @@ mod tests {
         let state = state();
         let drive = drive(&state);
         drive.hold(library_with_album("Trip"));
-        assert_eq!(drive.make_folder(&path(&["f:photos"]), "Party"), Ok("p:Party".to_owned()));
+        assert_eq!(drive.make_folder(&path(&["f:photos"]), "Party"), Ok("p:party".to_owned()));
         drive.connection(false);
         let offline = |what: &str| Err(StoreError::Source(SourceError::Offline(format!("{what} needs the server"))));
         let photos = path(&["f:photos"]);
@@ -1359,8 +1378,8 @@ mod tests {
         assert!(drive.list(&photos).await.unwrap().folders.iter().any(|folder| folder.name == "Trip"));
         assert_eq!(picture_ids(&drive.list(&path(&["f:photos", "a:al"])).await.unwrap()), ["p1"]);
         // An empty album made here needs no server to be forgotten.
-        assert_eq!(drive.remove_folder(&path(&["f:photos", "p:Party"])).await, Ok(()));
-        assert!(!drive.list(&photos).await.unwrap().folders.iter().any(|folder| folder.key == "p:Party"));
+        assert_eq!(drive.remove_folder(&path(&["f:photos", "p:party"])).await, Ok(()));
+        assert!(!drive.list(&photos).await.unwrap().folders.iter().any(|folder| folder.key == "p:party"));
         // Back online, the same calls are tried (and here fail, nothing answers).
         drive.connection(true);
         assert!(!matches!(drive.remove(&photos, "p1").await, Err(StoreError::Source(SourceError::Offline(reason))) if reason.ends_with("needs the server")));
@@ -1398,13 +1417,13 @@ mod tests {
         // test's next await).
         drive.connection(true);
         assert!(prom().contains("cimx_drive_online 1\n"));
-        assert_eq!(drive.make_folder(&path(&["f:photos"]), "Party"), Ok("p:Party".to_owned()));
+        assert_eq!(drive.make_folder(&path(&["f:photos"]), "Party"), Ok("p:party".to_owned()));
         assert!(prom().contains("cimx_pending_albums 1\n"));
 
         // The file cannot be replaced (a folder is in its place): the operation still succeeds.
         std::fs::remove_file(state.join("cimx.prom")).unwrap();
         std::fs::create_dir(state.join("cimx.prom")).unwrap();
-        assert_eq!(drive.make_folder(&path(&["f:photos"]), "Other"), Ok("p:Other".to_owned()));
-        assert!(drive.list(&path(&["f:photos"])).await.unwrap().folders.iter().any(|folder| folder.key == "p:Other"));
+        assert_eq!(drive.make_folder(&path(&["f:photos"]), "Other"), Ok("p:other".to_owned()));
+        assert!(drive.list(&path(&["f:photos"])).await.unwrap().folders.iter().any(|folder| folder.key == "p:other"));
     }
 }

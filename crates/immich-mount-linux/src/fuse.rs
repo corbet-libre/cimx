@@ -693,8 +693,9 @@ where
     Library: LibrarySource + 'static,
     Names: NameMemory + 'static,
 {
-    match list_detached(tree, folder, within(LISTING_DEADLINE, 1), patience).await {
-        Ok(Ok(entries)) => entries.into_iter().find(|entry| entry.name == name).ok_or(Errno::ENOENT),
+    let named = tree.clone();
+    match list_detached(tree, folder.clone(), within(LISTING_DEADLINE, 1), patience).await {
+        Ok(Ok(entries)) => named.named_entry(&folder, entries, name).ok_or(Errno::ENOENT),
         Ok(Err(error)) => Err(errno_for(&error)),
         Err(_) => Err(Errno::EIO),
     }
@@ -908,9 +909,10 @@ where
             // (rom-properties looks for game discs in each subfolder of the folder shown), so a probe is answered
             // from the listing at hand; without one it is answered absent while the folder is listed in the
             // background, ready for its visit.
+            let named = tree.clone();
             let found = if let Some((listings, budget)) = probing {
                 match tree.stale_listing(&parent_key) {
-                    Some(entries) => Ok(Ok(entries.into_iter().find(|entry| entry.name == name))),
+                    Some(entries) => Ok(Ok(named.named_entry(&parent_key, entries, &name))),
                     None => {
                         list_for_probe(tree, parent_key, listings, budget);
                         // Not remembered: once listed, the folder may hold the name after all.
@@ -918,9 +920,9 @@ where
                     }
                 }
             } else {
-                list_detached(tree, parent_key, within(LISTING_DEADLINE, 1), &patience)
+                list_detached(tree, parent_key.clone(), within(LISTING_DEADLINE, 1), &patience)
                     .await
-                    .map(|listing| listing.map(|entries| entries.into_iter().find(|entry| entry.name == name)))
+                    .map(|listing| listing.map(|entries| named.named_entry(&parent_key, entries, &name)))
             };
             match found {
                 Ok(Ok(Some(entry))) => {

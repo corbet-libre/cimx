@@ -125,7 +125,7 @@ tags = ["photos"]
 camera = true                       # its metadata names a camera
 
 [[source_albums]]
-album = "Captured by Me"            # the album's name, exactly
+album = "Captured by Me"            # the album's name, matched without case
 category = "photos"
 
 [[source_albums]]
@@ -316,6 +316,7 @@ cimx explain -d layout.toml screenshots/laptop/2026   # the tags a folder stands
 cimx where -d layout.toml <asset id>    # every path a picture shows at
 cimx rmdir -d layout.toml screenshots/laptop [--apply]   # what deleting that folder does (dry run), or do it
 cimx rename -d layout.toml laptop notebook [--apply]     # the declaration after a tag rename, or rename it in Immich
+cimx case -d layout.toml [--apply]      # what lowering every tag and album name takes (dry run), or do it
 cimx status --mount ~/images [--state DIR] [--renames DIR] [--hunt] [--prom]   # the drive's state as JSON (or Prometheus text), for a reporter
 ```
 
@@ -387,6 +388,40 @@ deleted, moved or renamed in the drive.
 Changes made in Immich show within one poll of the mount (ten seconds): its tag list is watched, and with a session
 also each picture's metadata, which a tag change rewrites. With an API key, a tag put on or taken off a picture in
 Immich shows within the layout's freshness window (ten minutes).
+
+### Names are lower case
+
+Every name the drive and `cimx` make or accept is lower case: tags and tag folders (a declaration with an upper-case
+folder or tag is refused), albums made or renamed in the tree, a new picture's file name, and the names `cimx name`,
+the helper and the machine names give. The Gallery's tag and album names are read in lower case, so two names that
+differ only by case are one name: a picture tagged `Screenshots` shows in `screenshots`, and the phone's system
+albums count as sources whatever their case. In the tree a name is looked up without case and finds the lower-case
+folder or file; making a folder whose name differs only by case from one there finds that one (`mkdir` answers "File
+exists", and the program saves into it), never a second folder.
+
+Operating systems and apps save into their own folders in the Pictures folder, which the tree stands in for. An
+alias sends such a folder's name, at the root, to the top folder its pictures belong in; the alias is never listed,
+it only answers a lookup, so a program that makes `Camera Roll` and saves into it saves into `photos`. Aliases are
+declared:
+
+```toml
+[[aliases]]
+name = "Camera Roll"                # matched without case
+folder = "photos"                   # a top folder
+```
+
+Without any declared, a built-in set applies (each only when its folder is declared): `Screenshots` and `Screen
+Recordings` to `screenshots` (Windows' Snipping Tool, GNOME and KDE screen captures, the phone's album of that name),
+`Camera Roll` and `Camera` to `photos` (Windows' Camera app, GNOME Snapshot and Cheese). A name with no alias, such as
+Windows' `Saved Pictures`, is refused at the root.
+
+Names the Gallery already holds in upper case are lowered by `cimx case`: a dry run unless `--apply` is given, it
+prints one line per step. A name with no twin is renamed. Twins that differ only by case are merged into one: the one
+already in lower case is kept (else the oldest, renamed after the merge), the twin's pictures get its tag or join its
+album, and only then is the twin deleted (an album's pictures stay). What cannot be merged without loss is listed and
+left for a person: an album that is shared or has a share link, one another account owns, a tag with tags below it.
+A twin album's description is dropped, and the dry run shows it. The phone's album sync may bring an upper-case album
+back; running `cimx case --apply` again merges it, so it is safe to run on a timer.
 
 ### Reading the library
 

@@ -187,6 +187,14 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Lower the Gallery's tag and album names: rename each name that is not in lower case, and merge the twins that
+    /// differ only by case into one (the lower-case one, else the oldest; a twin is deleted only after its pictures
+    /// are in the one kept). What cannot be merged without loss (a shared or foreign album, a tag with tags below it)
+    /// is listed and left. A dry run unless --apply is given; safe to run again.
+    Case {
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 fn main() {
@@ -469,7 +477,24 @@ fn run(cli: Cli) -> Result<()> {
                 eprintln!("dry run; --apply to do it");
             }
         }
+        Command::Case { apply } => {
+            let (tags, albums) = runtime.block_on(cimx::case::read(&client))?;
+            let steps = cimx::case::plan(&tags, &albums);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&steps)?);
+            } else if apply {
+                for line in runtime.block_on(cimx::case::apply(&client, &steps)) {
+                    println!("{line}");
+                }
+            } else {
+                for step in &steps {
+                    println!("{}", step.line());
+                }
+            }
+            eprintln!("{} tags, {} albums read; {} steps{}", tags.len(), albums.len(), steps.len(), if apply { "" } else { " (dry run; --apply to do them)" });
+        }
         Command::Rename { old, new, apply } => {
+            let new = cimx::case::lower(&new);
             let renamed = declaration.renamed(&old, &new);
             renamed.validate()?;
             if renamed == declaration {
@@ -477,7 +502,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             if apply {
                 let tags = runtime.block_on(client.tags())?;
-                let tag = tags.iter().find(|tag| tag.value == old).with_context(|| format!("Immich has no tag {old}"))?;
+                let tag = tags.iter().find(|tag| cimx::case::same(&tag.value, &old)).with_context(|| format!("Immich has no tag {old}"))?;
                 let changes = immich_api::TagChanges { name: Some(new.clone()), ..immich_api::TagChanges::default() };
                 runtime.block_on(client.update_tag(&tag.id, &changes))?;
                 eprintln!("renamed {old} to {new} in Immich; the declaration must now read:");

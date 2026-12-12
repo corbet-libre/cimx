@@ -318,6 +318,8 @@ pub struct Options {
 
 /// Rename the picture `id` to `new_name`, or resume its unfinished rename. Returns the new picture's id.
 pub async fn rename(client: &Client, state: &Path, id: &str, new_name: &str, options: Options) -> anyhow::Result<String> {
+    let lowered = crate::case::lower(new_name);
+    let new_name = lowered.as_str();
     let mut journal = match std::fs::read(journal_file(state, id)).ok().and_then(|bytes| serde_json::from_slice::<Journal>(&bytes).ok()) {
         Some(journal) if journal.step == Step::Done => return journal.new_id.ok_or_else(|| anyhow::anyhow!("a finished rename without its new id")),
         Some(journal) => journal,

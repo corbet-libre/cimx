@@ -35,7 +35,7 @@ pub struct Declaration {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
     /// Albums that say where a picture came from (a phone's system albums): never shown as album folders, never
-    /// listed by the hunt, and read first by the keeper. Names match exactly, case included.
+    /// listed by the hunt, and read first by the keeper. Names match without case.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_albums: Vec<SourceAlbum>,
     /// How pictures are described.
@@ -45,6 +45,10 @@ pub struct Declaration {
     /// ever a proposal: a value is used once a person declares it among the kind's tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub themes: Vec<Themes>,
+    /// The names operating systems and apps give their own folders in the Pictures folder, each sent at the root to
+    /// the top folder its pictures belong in; none declared: the built-in set ([`crate::case::default_aliases`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<crate::case::Alias>,
 }
 
 /// One level whose values are proposed by machine: the top folder, the kind of its level, and how many values a
@@ -354,7 +358,7 @@ impl Describe {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceAlbum {
-    /// The album's name, exactly.
+    /// The album's name, as the phone gives it (matched without case).
     pub album: String,
     /// The top folder's tag its pictures get (`photos` for the phone's own camera), if it says one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -498,6 +502,10 @@ pub enum DeclarationError {
     NoFolders,
     #[error("`{0}` cannot be a folder or tag name: it must be a non-empty file name without `/`")]
     BadName(String),
+    #[error("`{0}` is not in lower case: every folder and tag name is (write `{1}`)")]
+    NotLowercase(String, String),
+    #[error("the alias `{0}`: {1}")]
+    BadAlias(String, String),
     #[error("the folder `{0}` is declared twice (names are compared without case)")]
     DuplicateFolder(String),
     #[error("the folder `{folder}` names the kind `{kind}`, which is not declared")]
@@ -517,6 +525,14 @@ pub enum DeclarationError {
 }
 
 impl Declaration {
+    /// The aliases in force: the declared ones, else the built-in set less those whose folder is not declared.
+    pub fn aliases(&self) -> Vec<crate::case::Alias> {
+        if !self.aliases.is_empty() {
+            return self.aliases.clone();
+        }
+        crate::case::default_aliases().into_iter().filter(|alias| self.folders.iter().any(|folder| folder.name == alias.folder)).collect()
+    }
+
     /// Read and check a declaration.
     pub fn parse(text: &str) -> Result<Declaration, DeclarationError> {
         let declaration: Declaration = toml::from_str(text).map_err(|error| DeclarationError::Unparsable(error.to_string()))?;
@@ -596,6 +612,18 @@ impl Declaration {
         }
         let declared = self.tags();
         let top: Vec<&str> = self.folders.iter().map(TopFolder::tag).collect();
+        for (index, alias) in self.aliases.iter().enumerate() {
+            let bad = |problem: &str| DeclarationError::BadAlias(alias.name.clone(), problem.to_owned());
+            if !self.folders.iter().any(|folder| folder.name == alias.folder) {
+                return Err(bad(&format!("`{}` is no top folder", alias.folder)));
+            }
+            if self.folders.iter().any(|folder| crate::case::same(&folder.name, &alias.name) && folder.name != alias.folder) {
+                return Err(bad("it is the name of another top folder"));
+            }
+            if self.aliases[..index].iter().any(|earlier| crate::case::same(&earlier.name, &alias.name)) {
+                return Err(bad("declared twice"));
+            }
+        }
         for source in &self.source_albums {
             let bad = |problem: String| DeclarationError::BadDescribe(format!("source album `{}`: {problem}", source.album));
             if let Some(category) = source.category.as_deref().filter(|category| !top.contains(category)) {
@@ -723,10 +751,13 @@ impl Declaration {
 fn check_name(name: &str) -> Result<(), DeclarationError> {
     let bad = name.trim() != name || name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0');
     if bad {
-        Err(DeclarationError::BadName(name.to_owned()))
-    } else {
-        Ok(())
+        return Err(DeclarationError::BadName(name.to_owned()));
     }
+    let lowered = crate::case::lower(name);
+    if lowered != name {
+        return Err(DeclarationError::NotLowercase(name.to_owned(), lowered));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -858,15 +889,17 @@ mod tests {
 
     #[test]
     fn a_tag_in_two_kinds_is_refused() {
-        let text = "[kinds.a]\ntags = [\"x\"]\n[kinds.b]\ntags = [\"X\"]\n[[folders]]\nname = \"f\"\n";
-        assert!(matches!(refused(text), DeclarationError::Ambiguous { tag, .. } if tag == "X"));
+        let text = "[kinds.a]\ntags = [\"x\"]\n[kinds.b]\ntags = [\"x\"]\n[[folders]]\nname = \"f\"\n";
+        assert!(matches!(refused(text), DeclarationError::Ambiguous { tag, .. } if tag == "x"));
+        let twin = "[kinds.a]\ntags = [\"x\"]\n[kinds.b]\ntags = [\"X\"]\n[[folders]]\nname = \"f\"\n";
+        assert!(matches!(refused(twin), DeclarationError::NotLowercase(tag, lowered) if tag == "X" && lowered == "x"));
     }
 
     #[test]
     fn a_skip_layout_whose_kinds_could_meet_by_name_in_one_folder_is_refused() {
         // With `skip`, a folder lists the values of every later kind side by side, so two kinds must not share a name.
-        let text = "[kinds.a]\ntags = [\"x\"]\n[kinds.b]\ntags = [\"X\"]\n[[folders]]\nname = \"f\"\nlevels = [\"a\", \"b\"]\ngaps = \"skip\"\n";
-        assert!(matches!(refused(text), DeclarationError::Ambiguous { tag, .. } if tag == "X"));
+        let text = "[kinds.a]\ntags = [\"x\"]\n[kinds.b]\ntags = [\"x\"]\n[[folders]]\nname = \"f\"\nlevels = [\"a\", \"b\"]\ngaps = \"skip\"\n";
+        assert!(matches!(refused(text), DeclarationError::Ambiguous { tag, .. } if tag == "x"));
     }
 
     #[test]
@@ -879,7 +912,14 @@ mod tests {
     fn mistakes_in_folders_are_refused() {
         assert_eq!(refused("folders = []"), DeclarationError::NoFolders);
         assert!(matches!(refused("[[folders]]\nname = \"a/b\"\n"), DeclarationError::BadName(_)));
-        assert!(matches!(refused("[[folders]]\nname = \"a\"\n[[folders]]\nname = \"A\"\ntag = \"other\"\n"), DeclarationError::DuplicateFolder(_)));
+        assert!(matches!(refused("[[folders]]\nname = \"a\"\n[[folders]]\nname = \"A\"\ntag = \"other\"\n"), DeclarationError::NotLowercase(..)));
+        assert!(matches!(refused("[[folders]]\nname = \"a\"\n[[folders]]\nname = \"a\"\ntag = \"other\"\n"), DeclarationError::DuplicateFolder(_)));
+        assert!(matches!(refused("[[folders]]\nname = \"a\"\n[[aliases]]\nname = \"Pics\"\nfolder = \"b\"\n"), DeclarationError::BadAlias(..)));
+        assert!(matches!(refused("[[folders]]\nname = \"a\"\n[[folders]]\nname = \"b\"\n[[aliases]]\nname = \"A\"\nfolder = \"b\"\n"), DeclarationError::BadAlias(..)));
+        let aliased = Declaration::parse("[[folders]]\nname = \"a\"\n[[aliases]]\nname = \"Camera Roll\"\nfolder = \"a\"\n").unwrap();
+        assert_eq!(aliased.aliases().len(), 1, "declared aliases replace the built-in set");
+        let plain = Declaration::parse("[[folders]]\nname = \"photos\"\n").unwrap();
+        assert_eq!(plain.aliases().iter().map(|alias| alias.name.as_str()).collect::<Vec<_>>(), ["Camera Roll", "Camera"], "built-in aliases to undeclared folders drop out");
         assert!(matches!(refused("[[folders]]\nname = \"a\"\nlevels = [\"none\"]\n"), DeclarationError::UnknownKind { .. }));
         assert!(matches!(
             refused("[kinds.k]\ntags = [\"v\"]\n[[folders]]\nname = \"a\"\nlevels = [\"k\", \"k\"]\n"),

@@ -27,7 +27,7 @@ pub fn received(declaration: &Declaration, library: &Library, id: &str) -> bool 
         .source_albums
         .iter()
         .filter(|source| source.ours == Some(false))
-        .any(|source| library.albums.iter().any(|album| album.name == source.album && album.asset_ids.iter().any(|asset| asset == id)))
+        .any(|source| library.albums.iter().any(|album| crate::case::same(&album.name, &source.album) && album.asset_ids.iter().any(|asset| asset == id)))
 }
 
 pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
@@ -48,7 +48,7 @@ pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
             // Where it came from first: the first declared source album it is in that says anything.
             let source = declaration.source_albums.iter().find(|source| {
                 (source.category.is_some() || source.ours == Some(false))
-                    && library.albums.iter().any(|album| album.name == source.album && album.asset_ids.contains(id))
+                    && library.albums.iter().any(|album| crate::case::same(&album.name, &source.album) && album.asset_ids.contains(id))
             });
             let in_album = library.albums.iter().filter(|album| album.asset_ids.contains(id)).find_map(|album| {
                 album_places.iter().find(|(album_id, _)| *album_id == album.id).map(|(_, tags)| tags.clone())
@@ -78,7 +78,7 @@ pub fn plan(declaration: &Declaration, library: &Library) -> Plan {
             .source_albums
             .iter()
             .filter(|source| source.category.as_ref().is_some_and(|category| tags.contains(category)))
-            .filter(|source| library.albums.iter().any(|album| album.name == source.album && album.asset_ids.contains(id)))
+            .filter(|source| library.albums.iter().any(|album| crate::case::same(&album.name, &source.album) && album.asset_ids.contains(id)))
             .flat_map(|source| source.tags.iter().cloned())
             .collect();
         tags.extend(said);
