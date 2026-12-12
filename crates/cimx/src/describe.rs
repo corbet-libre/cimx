@@ -1495,6 +1495,20 @@ fields = { caption = "text", keywords = "phrases", level_occasion = "level" }
     }
 
     #[test]
+    fn a_levels_only_answer_is_checked_read_back_to_its_tag_and_costs_what_the_provider_reports() {
+        let declaration = Declaration::parse(SHOWN_LEVELS).unwrap();
+        let asking = levels_profile(&resolve_for(&declaration, "ephemera"), &["level_occasion".to_owned()]);
+        // About 430 tokens in (the short question, the closed list, the facts, a 512 pixel picture) and a dozen out.
+        let response = json!({"result": {"choices": [{"message": {"content": "{\"level_occasion\": \"food\"}"}}], "usage": {"prompt_tokens": 430, "completion_tokens": 12}}});
+        let (answer, units) = check(&response, &asking, &[]);
+        let answer = answer.unwrap();
+        assert_eq!(level_tags(&declaration, &asking, Some(&answer)), ["dining"]);
+        assert!((3.5..5.0).contains(&units), "the units of a levels-only call: {units}");
+        let wrong = json!({"result": {"choices": [{"message": {"content": "{\"caption\": \"A flyer.\"}"}}], "usage": {"prompt_tokens": 430, "completion_tokens": 12}}});
+        assert!(check(&wrong, &asking, &[]).0.is_err(), "the asked field is the one that must be there");
+    }
+
+    #[test]
     fn a_closed_list_is_stated_in_the_question_and_an_answer_outside_it_becomes_the_catchall() {
         let declaration = Declaration::parse(LEVELS).unwrap();
         let profile = resolve_for(&declaration, "photos");
