@@ -99,6 +99,11 @@ pub async fn read_library(client: &Client, media: Media, everything: bool) -> Re
         }
     }
     for (album, assets) in in_albums {
+        // An album that holds only the other media is no business of this tree (the videos tree is not told that the
+        // pictures' albums have no video in them); an album with nothing in it at all is still a fault the hunt lists.
+        if assets.is_empty() && album.asset_count > 0 {
+            continue;
+        }
         let asset_ids = assets.iter().map(|(asset, _)| asset.id.clone()).collect();
         for asset in assets {
             library_entry(&mut library, asset);
@@ -268,11 +273,19 @@ pub(crate) mod tests {
     /// A Gallery that answers every search with the same four assets whatever the filter says (a server, or a version,
     /// that ignored the request's `type`), and keeps the search bodies it was sent. Everything else answers an empty list.
     pub(crate) async fn fake_gallery() -> (String, Arc<Mutex<Vec<String>>>) {
+        let (address, searches, _) = fake_gallery_with_requests().await;
+        (address, searches)
+    }
+
+    /// The same, and the request line of every request it was sent.
+    pub(crate) async fn fake_gallery_with_requests() -> (String, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let searches = Arc::new(Mutex::new(Vec::new()));
         let kept = searches.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let lines = requests.clone();
         let item = |id: &str, name: &str, kind: &str, visibility: &str, trashed: bool, extra: &str| {
             format!(
                 r#"{{"id":"{id}","originalFileName":"{name}","fileCreatedAt":"2026-03-09T10:00:00.000Z","localDateTime":"2026-03-09T10:00:00.000Z","type":"{kind}","visibility":"{visibility}","isTrashed":{trashed}{extra}}}"#
@@ -289,7 +302,7 @@ pub(crate) mod tests {
         let search = format!(r#"{{"assets":{{"items":[{items}],"nextCursor":null}}}}"#);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let (kept, search) = (kept.clone(), search.clone());
+                let (kept, search, lines) = (kept.clone(), search.clone(), lines.clone());
                 tokio::spawn(async move {
                     let mut received = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -308,9 +321,14 @@ pub(crate) mod tests {
                         }
                     }
                     let text = String::from_utf8_lossy(&received).into_owned();
+                    lines.lock().unwrap().push(text.lines().next().unwrap_or_default().to_owned());
+                    let sent = text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned();
                     let body = if text.starts_with("POST") && text.contains("/search/metadata") {
-                        kept.lock().unwrap().push(text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned());
-                        search
+                        kept.lock().unwrap().push(sent.clone());
+                        // The assets of an album: none, whatever the album says it holds.
+                        if sent.contains("albumIds") { r#"{"assets":{"items":[],"nextCursor":null}}"#.to_owned() } else { search }
+                    } else if text.starts_with("GET") && text.contains("/albums") {
+                        r#"[{"id":"held","albumName":"Holds the other media","assetCount":3,"createdAt":"2026-01-01T00:00:00.000Z"},{"id":"bare","albumName":"Bare","assetCount":0,"createdAt":"2026-01-01T00:00:00.000Z"}]"#.to_owned()
                     } else {
                         "[]".to_owned()
                     };
@@ -320,7 +338,7 @@ pub(crate) mod tests {
                 });
             }
         });
-        (address, searches)
+        (address, searches, requests)
     }
 
     #[tokio::test]
@@ -332,6 +350,7 @@ pub(crate) mod tests {
         assert_eq!(ids(&images), ["shot", "still"], "no video, whatever the server sends: the clip, the trashed one and the hidden motion part stay out");
         let videos = read_library(&client, Media::Video, true).await.unwrap();
         assert_eq!(ids(&videos), ["clip"], "the hidden motion part of the Live Photo is not a video; it belongs to its picture");
+        assert_eq!(images.albums.iter().map(|album| album.name.as_str()).collect::<Vec<_>>(), ["bare"], "an album that holds only the other media is left out, an empty one stays a fault");
         let bodies = searches.lock().unwrap().clone();
         assert!(bodies.iter().any(|body| body.contains(r#""type":{"eq":"IMAGE"}"#)) && bodies.iter().any(|body| body.contains(r#""type":{"eq":"VIDEO"}"#)), "the search itself asks for the media: {bodies:?}");
     }

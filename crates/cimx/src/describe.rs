@@ -752,6 +752,13 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
                 }
             }
         }
+        // A category kept from the paid model needs neither the text read in the picture nor a call: videos, say, until a
+        // profile for them is declared.
+        if !settings.profile(found.as_deref().unwrap_or("unknown")).model && (found.is_some() || settings.classifier.is_none()) {
+            item.status = "not-sent".to_owned();
+            run.items.push(item);
+            continue;
+        }
         let text: Vec<String> = client.asset_ocr(&asset.id).await.unwrap_or_default().into_iter().map(|read| read.text).collect();
         let facts = Facts {
             taken: asset.local_date_time,
@@ -1265,5 +1272,19 @@ prompt = "Describe it."
         assert_eq!(category_rule(&declaration, &none, "cam_1.jpg", None), Some(("photos".to_owned(), true)));
         assert_eq!(category_rule(&declaration, &["ephemera".to_owned()].into_iter().collect(), "cam_1.jpg", None), Some(("ephemera".to_owned(), false)), "the owner's own tag first");
         assert_eq!(category_rule(&declaration, &none, "other.jpg", None), None);
+    }
+
+    #[tokio::test]
+    async fn a_tree_whose_profile_keeps_its_pictures_from_the_paid_model_reads_no_text_for_them() {
+        let (server, _, requests) = crate::gallery::tests::fake_gallery_with_requests().await;
+        let client = immich_api::Client::new(&server, None, "cimx-tests").unwrap();
+        let declaration = Declaration::parse("media = \"video\"\n[[folders]]\nname = \"clips\"\n[describe.profiles.default]\nmodel = false\n").unwrap();
+        let state = std::env::temp_dir().join(format!("cimx-describe-videos-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let endpoints = Endpoints { order: Vec::new(), local: None, workers: None };
+        let selection = Selection { limit: 10, ..Selection::default() };
+        let run = run(&client, &declaration, &state, &selection, &endpoints, Mode::Plan).await.unwrap();
+        assert_eq!(run.items.iter().map(|item| (item.id.as_str(), item.status.as_str())).collect::<Vec<_>>(), [("clip", "not-sent")], "the one video that is shown, and no image");
+        assert!(requests.lock().unwrap().iter().all(|line| !line.contains("/ocr")), "no text was asked for: {:?}", requests.lock().unwrap());
     }
 }
