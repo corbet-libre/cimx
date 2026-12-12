@@ -62,18 +62,21 @@ pub struct Resolved {
     pub name: Vec<Vec<String>>,
     pub text_only_from: Option<usize>,
     pub max_tokens: u32,
-    /// The closed lists of the fields of kind `level`: the kind's tags, by field.
+    /// The closed lists of the fields of kind `level`: the names the kind's folders show, by field (the model answers
+    /// with a name; `level_tags` turns it back into the tag).
     pub levels: BTreeMap<String, Vec<String>>,
 }
 
-/// The profile of a category with its closed lists (the tags of the kind each `level` field answers from).
+/// The profile of a category with its closed lists (the folder names of the kind each `level` field answers from).
 pub fn resolve_for(declaration: &Declaration, category: &str) -> Resolved {
     let mut resolved = resolve(&declaration.describe.profile(category), &declaration.describe.language);
     resolved.levels = resolved
         .fields
         .iter()
         .filter(|(_, kind)| **kind == FieldKind::Level)
-        .filter_map(|(field, _)| declaration.kinds.get(field.strip_prefix(crate::declaration::LEVEL_PREFIX)?).map(|kind| (field.clone(), kind.tags.clone())))
+        .filter_map(|(field, _)| {
+            declaration.kinds.get(field.strip_prefix(crate::declaration::LEVEL_PREFIX)?).map(|kind| (field.clone(), kind.tags.iter().map(|tag| kind.shown(tag).to_owned()).collect()))
+        })
         .collect();
     resolved
 }
@@ -117,17 +120,18 @@ pub fn category_of(declaration: &Declaration, tags: &BTreeSet<String>, file_name
     category_rule(declaration, tags, file_name, camera).map(|(category, _)| category)
 }
 
-/// The level tags an answer gives: for each field of kind `level`, the answered value when it is in the kind's closed
-/// list, else the kind's catch-all.
+/// The level tags an answer gives: for each field of kind `level`, the tag of the answered value (named as its folder
+/// shows it) when it is in the kind's closed list, else the kind's catch-all.
 pub fn level_tags(declaration: &Declaration, profile: &Resolved, answer: Option<&Answer>) -> Vec<String> {
     let Some(answer) = answer else { return Vec::new() };
     profile
         .levels
-        .iter()
-        .filter_map(|(field, values)| {
+        .keys()
+        .filter_map(|field| {
             let value = answer.get(field).and_then(Value::as_str).map(|text| text.trim().to_lowercase()).unwrap_or_default();
             let kind = declaration.kinds.get(field.strip_prefix(crate::declaration::LEVEL_PREFIX)?)?;
-            if values.contains(&value) { Some(value) } else { kind.catchall.clone() }
+            // The name the folder shows, or the tag itself; anything else is the catch-all.
+            kind.tag_shown_as(&value).map(str::to_owned).or_else(|| kind.tags.contains(&value).then_some(value)).or_else(|| kind.catchall.clone())
         })
         .collect()
 }
@@ -984,6 +988,192 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
     Ok(run)
 }
 
+/// The question of a levels-only pass: no caption, no keywords, no name; only the closed lists.
+pub const LEVELS_PROMPT: &str = "You place one picture from a private photo library on closed lists. Look at the picture and the facts, and answer with a JSON object that has exactly the fields asked, each one of the words listed for it. Nothing else.";
+
+/// The answer of a levels-only call is a few short words.
+pub const LEVELS_MAX_TOKENS: u32 = 48;
+
+fn levels_file(state: &Path) -> std::path::PathBuf {
+    state.join("levels.json")
+}
+
+/// The pictures a levels-only pass has answered for, as kept in the state folder (an answer outside the list is the
+/// catch-all, and the picture is not asked again).
+pub fn levelled(state: &Path) -> BTreeSet<String> {
+    std::fs::read(levels_file(state)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+/// The profile of a levels-only question: the `missing` level fields of `profile`, and nothing else.
+pub fn levels_profile(profile: &Resolved, missing: &[String]) -> Resolved {
+    Resolved {
+        model: true,
+        prompt: LEVELS_PROMPT.to_owned(),
+        fields: missing.iter().map(|field| (field.clone(), FieldKind::Level)).collect(),
+        description: String::new(),
+        name: Vec::new(),
+        text_only_from: profile.text_only_from,
+        max_tokens: LEVELS_MAX_TOKENS,
+        levels: profile.levels.iter().filter(|(field, _)| missing.contains(field)).map(|(field, values)| (field.clone(), values.clone())).collect(),
+    }
+}
+
+/// The level fields of `category`'s profile that a picture with `tags` still lacks: no value of the kind but its
+/// catch-all, in a top folder that shows the kind.
+pub fn missing_levels(declaration: &Declaration, profile: &Resolved, folder: &crate::declaration::TopFolder, tags: &BTreeSet<String>) -> Vec<String> {
+    profile
+        .levels
+        .keys()
+        .filter(|field| {
+            let Some(kind_name) = field.strip_prefix(crate::declaration::LEVEL_PREFIX) else { return false };
+            let Some(kind) = declaration.kinds.get(kind_name) else { return false };
+            folder.levels.iter().any(|level| level == kind_name) && !tags.iter().any(|tag| kind.tags.contains(tag) && kind.catchall.as_ref() != Some(tag))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Ask only for the level values a described picture lacks, from the closed lists (the same meter, ceiling and
+/// endpoints as a description; the picture's record and the ledger of described pictures are not touched). A picture
+/// answered for goes into its own ledger, `levels.json`, whatever the answer was: an answer outside the list is the
+/// catch-all and the picture waits no more. In `Plan` mode no call is made and nothing is written; a run takes up to
+/// `limit` pictures, newest taken first.
+pub async fn levels_run(client: &immich_api::Client, declaration: &Declaration, state: &Path, limit: usize, endpoints: &Endpoints, mode: Mode) -> anyhow::Result<Run> {
+    let settings = &declaration.describe;
+    let meter = Meter::new(state, f64::from(settings.neurons_per_day));
+    let library = crate::gallery::read_library(client, declaration.media, true).await?;
+    let described = described(state);
+    let mut asked = levelled(state);
+    let mut members: HashMap<String, Vec<String>> = HashMap::new();
+    for stack in client.stacks(None).await? {
+        members.insert(stack.primary_asset_id.clone(), stack.assets.iter().map(|asset| asset.id.clone()).filter(|id| *id != stack.primary_asset_id).collect());
+    }
+    let mut waiting: Vec<(&crate::layout::Picture, &crate::declaration::TopFolder, Resolved, Vec<String>)> = Vec::new();
+    for id in described.iter().filter(|id| !asked.contains(*id)) {
+        let Some(picture) = library.pictures.get(id) else { continue };
+        let Some(folder) = declaration.folders.iter().find(|folder| picture.tags.contains(folder.tag())) else { continue };
+        let profile = resolve_for(declaration, folder.tag());
+        let missing = if profile.model { missing_levels(declaration, &profile, folder, &picture.tags) } else { Vec::new() };
+        if !missing.is_empty() {
+            waiting.push((picture, folder, profile, missing));
+        }
+    }
+    waiting.sort_by(|left, right| right.0.asset.local_capture_time.cmp(&left.0.asset.local_capture_time).then_with(|| left.0.asset.id.cmp(&right.0.asset.id)));
+    let mut run = Run { waiting: waiting.len(), used_today: meter.used_today(), ceiling: meter.ceiling(), items: Vec::new() };
+    let mut planned = run.used_today;
+    for (picture, folder, profile, missing) in waiting.into_iter().take(limit) {
+        let Ok(asset) = client.asset(&picture.asset.id).await else { continue };
+        let asset = &asset;
+        let text: Vec<String> = client.asset_ocr(&asset.id).await.unwrap_or_default().into_iter().map(|read| read.text).collect();
+        let facts = Facts {
+            taken: asset.local_date_time,
+            place: [asset.city.clone(), asset.country.clone()].into_iter().flatten().collect(),
+            camera: crate::gallery::camera_of(asset),
+            text: text.join(" "),
+        };
+        let asking = levels_profile(&profile, &missing);
+        let text_only = asking.text_only_from.is_some_and(|least| facts.text.chars().count() >= least);
+        let mut item = Item {
+            id: asset.id.clone(),
+            category: folder.tag().to_owned(),
+            category_from: "tag".to_owned(),
+            classifier: None,
+            endpoint: endpoints.first(),
+            text_only,
+            estimate: estimate(&asking, &facts, !text_only),
+            members: members.get(&asset.id).map_or(0, Vec::len),
+            status: "planned".to_owned(),
+            neurons: 0.0,
+            description: None,
+            parts: BTreeMap::new(),
+            name: None,
+            seconds: 0.0,
+        };
+        if mode == Mode::Plan {
+            if item.endpoint == Some(Endpoint::Workers) {
+                if planned + item.estimate > run.ceiling {
+                    break;
+                }
+                planned += item.estimate;
+            }
+            run.items.push(item);
+            continue;
+        }
+        let shot = if text_only {
+            None
+        } else {
+            match preview(client, &asset.id, EDGE).await {
+                Some(shot) => Some(shot),
+                None => {
+                    item.status = "no-preview".to_owned();
+                    run.items.push(item);
+                    continue;
+                }
+            }
+        };
+        let started = std::time::Instant::now();
+        let mut answered: Option<Answer> = None;
+        let mut attempts = 0;
+        'endpoints: for endpoint in endpoints.order.iter().copied() {
+            for strict in [true, false] {
+                let reservation = match endpoint {
+                    Endpoint::Workers if endpoints.workers.is_some() => match meter.reserve(&format!("{}-levels-{attempts}-{}", asset.id, Utc::now().timestamp_nanos_opt().unwrap_or_default()), item.estimate)? {
+                        Some(reservation) => Some(reservation),
+                        None => break 'endpoints,
+                    },
+                    Endpoint::Local if endpoints.local.is_some() => None,
+                    _ => continue 'endpoints,
+                };
+                attempts += 1;
+                let called = endpoints.call(endpoint, &request(&asking, &settings.categories, &facts, shot.as_deref(), strict)).await;
+                let reached = called.is_ok();
+                let (answer, units) = match called {
+                    Ok(response) => check(&response, &asking, &settings.categories),
+                    Err(error) => (Err(error.to_string()), if reservation.is_some() { item.estimate } else { 0.0 }),
+                };
+                if let Some(reservation) = &reservation {
+                    meter.settle(reservation, units)?;
+                    item.neurons += units;
+                }
+                if let Ok(answer) = answer {
+                    answered = Some(answer);
+                    break 'endpoints;
+                }
+                if !reached {
+                    continue 'endpoints;
+                }
+            }
+        }
+        item.seconds = started.elapsed().as_secs_f64();
+        if attempts == 0 {
+            item.status = "meter-full".to_owned();
+            run.items.push(item);
+            break; // the meter is full for today
+        }
+        let Some(answer) = answered else {
+            item.status = "failed".to_owned();
+            run.items.push(item);
+            continue;
+        };
+        let tags = level_tags(declaration, &asking, Some(&answer));
+        item.status = if mode == Mode::Preview { "previewed" } else { "ok" }.to_owned();
+        item.parts = tags.iter().enumerate().map(|(index, tag)| (missing[index.min(missing.len() - 1)].clone(), tag.clone())).collect();
+        if mode == Mode::Apply {
+            let mut plan = crate::layout::Plan::default();
+            for tag in tags {
+                let ids = plan.tag.entry(tag).or_default();
+                ids.insert(asset.id.clone());
+                ids.extend(members.get(&asset.id).into_iter().flatten().cloned());
+            }
+            crate::gallery::add_tags(client, &plan).await?;
+            asked.insert(asset.id.clone());
+            crate::drive::write_durably(&levels_file(state), &serde_json::to_vec(&asked)?)?;
+        }
+        run.items.push(item);
+    }
+    Ok(run)
+}
+
 /// Write the description where it may be written (the picture and its stack's members) and the record of each.
 async fn imbibe(client: &immich_api::Client, asset: &immich_api::Asset, profile: &Resolved, record: &mut Record, members: &[String]) -> anyhow::Result<()> {
     let text = record.answer.as_ref().map(|answer| render(&profile.description, answer));
@@ -1237,6 +1427,72 @@ levels = ["theme"]
 fields = { caption = "text", keywords = "phrases", level_theme = "level" }
 prompt = "Describe it."
 "#;
+
+    const SHOWN_LEVELS: &str = r#"
+[kinds.theme]
+tags = ["records", "food", "other_theme"]
+catchall = "other_theme"
+[kinds.theme.names]
+other_theme = "other"
+[kinds.occasion]
+tags = ["jobs", "dining", "other_occasion"]
+catchall = "other_occasion"
+[kinds.occasion.names]
+dining = "food"
+other_occasion = "other"
+[[folders]]
+name = "photos"
+levels = ["theme"]
+[[folders]]
+name = "ephemera"
+levels = ["occasion"]
+[describe.profiles.photos]
+fields = { caption = "text", keywords = "phrases", level_theme = "level" }
+[describe.profiles.ephemera]
+fields = { caption = "text", keywords = "phrases", level_occasion = "level" }
+"#;
+
+    fn facts_of(text: &str) -> Facts {
+        Facts { taken: chrono::NaiveDate::from_ymd_opt(2026, 3, 9).unwrap().and_hms_opt(10, 0, 0).unwrap(), place: vec!["frankfurt".to_owned(), "germany".to_owned()], camera: Some("apple iphone 15".to_owned()), text: text.to_owned() }
+    }
+
+    #[test]
+    fn the_question_names_the_folders_as_they_show_and_the_answer_goes_back_to_the_tag() {
+        let declaration = Declaration::parse(SHOWN_LEVELS).unwrap();
+        let theme = resolve_for(&declaration, "photos");
+        let occasion = resolve_for(&declaration, "ephemera");
+        assert_eq!(theme.levels["level_theme"], ["records", "food", "other"]);
+        assert_eq!(occasion.levels["level_occasion"], ["jobs", "food", "other"]);
+        let answer = |field: &str, value: &str| -> Answer { serde_json::from_value(json!({ field: value })).unwrap() };
+        assert_eq!(level_tags(&declaration, &theme, Some(&answer("level_theme", "food"))), ["food"], "the theme `food` is its own tag");
+        assert_eq!(level_tags(&declaration, &occasion, Some(&answer("level_occasion", "food"))), ["dining"], "the occasion shown as `food` is the tag `dining`");
+        assert_eq!(level_tags(&declaration, &occasion, Some(&answer("level_occasion", "dining"))), ["dining"], "the tag itself is taken as well");
+        assert_eq!(level_tags(&declaration, &occasion, Some(&answer("level_occasion", "Other"))), ["other_occasion"]);
+        assert_eq!(level_tags(&declaration, &theme, Some(&answer("level_theme", "spaceships"))), ["other_theme"], "outside the list: the catch-all, by its tag");
+    }
+
+    #[test]
+    fn a_levels_only_question_asks_for_the_missing_fields_alone_and_costs_a_fraction_of_a_description() {
+        let declaration = Declaration::parse(SHOWN_LEVELS).unwrap();
+        let folder = &declaration.folders[0];
+        let profile = resolve_for(&declaration, "photos");
+        let tags = |list: &[&str]| -> BTreeSet<String> { list.iter().map(|tag| (*tag).to_owned()).collect() };
+        // Nothing, or only the catch-all, of the kind: the field is missing. A specific value: it is not.
+        assert_eq!(missing_levels(&declaration, &profile, folder, &tags(&["photos"])), ["level_theme"]);
+        assert_eq!(missing_levels(&declaration, &profile, folder, &tags(&["photos", "other_theme"])), ["level_theme"]);
+        assert!(missing_levels(&declaration, &profile, folder, &tags(&["photos", "records", "other_theme"])).is_empty());
+        let asking = levels_profile(&profile, &["level_theme".to_owned()]);
+        assert_eq!(asking.fields.keys().collect::<Vec<_>>(), ["level_theme"]);
+        assert_eq!(asking.max_tokens, LEVELS_MAX_TOKENS);
+        let body = request(&asking, &[], &facts_of(""), None, true);
+        assert_eq!(body["response_format"]["json_schema"]["schema"]["required"], json!(["level_theme"]));
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains("exactly one of: records, food, other."));
+        // The cost, from the code constants: a picture of 512 pixels and the facts a photo has.
+        let full = estimate(&resolve_for(&declaration, "photos"), &facts_of(""), true);
+        let levels = estimate(&asking, &facts_of(""), true);
+        assert!(levels < full / 2.0, "levels {levels} against a description {full}");
+        assert!((3.0..6.5).contains(&levels), "worst case of a levels-only call: {levels} Neurons");
+    }
 
     #[test]
     fn a_closed_list_is_stated_in_the_question_and_an_answer_outside_it_becomes_the_catchall() {

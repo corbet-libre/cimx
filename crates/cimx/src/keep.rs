@@ -790,7 +790,13 @@ pub async fn describe_pass(client: &immich_api::Client, declaration: &Declaratio
     }
     let selection = crate::describe::Selection { limit: usize::MAX, ..Default::default() };
     let run = crate::describe::run(client, declaration, &describer.state, &selection, &describer.endpoints, crate::describe::Mode::Apply).await?;
-    Ok(run.items.iter().filter(|item| item.status == "ok").count())
+    let described = run.items.iter().filter(|item| item.status == "ok").count();
+    // What room the meter has left goes to the level values of pictures described before the levels were declared.
+    if meter.ceiling() - meter.used_today() < ROOM {
+        return Ok(described);
+    }
+    let levels = crate::describe::levels_run(client, declaration, &describer.state, usize::MAX, &describer.endpoints, crate::describe::Mode::Apply).await?;
+    Ok(described + levels.items.iter().filter(|item| item.status == "ok").count())
 }
 
 /// The keeper as a socket-started helper (for one declaration or several: one keeper, one ledger, one state): every HTTP request on `listener` (the Gallery's workflow webhook, or anyone

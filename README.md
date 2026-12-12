@@ -116,8 +116,14 @@ catch-all value when a specific value of that level is there, and, with the help
   cannot read ends it, and `cimx hunt` lists the picture as `incomplete`. A kind may declare a `catchall` (one of its
   tags): a level nothing can fill gets it last, so no level holds a picture back, and the keeper takes it off again
   when a specific value of that level arrives (it is never sticky);
-- a profile field of kind `level` named `level_<kind>` answers from the kind's tags, a closed list the question states:
-  the answer becomes the picture's value of that level, and an answer outside the list becomes the kind's catch-all.
+- a profile field of kind `level` named `level_<kind>` answers from the kind's values, a closed list the question
+  states: the answer becomes the picture's value of that level, and an answer outside the list becomes the kind's
+  catch-all;
+- a tag means one thing in a declaration, but a folder name only has to differ from its siblings. A kind's `names`
+  table (`[kinds.theme.names]`, `other_theme = "other"`) gives a value's folder the name it shows when that is not the
+  tag, so two kinds can both show `other`, or one shows `food` for the tag `dining` while another has the tag `food`.
+  Closed lists, the tree and the folder names a person types use the shown names; tags, keys and the keeper use the
+  tags. A value with a name of its own is renamed in the declaration, not by renaming its folder.
 
 ```toml
 [kinds.device]
@@ -199,6 +205,13 @@ reported units then replace the reservation. An answer that runs to its cap, is 
 retried once in plain JSON mode. The caption and its keywords go into the picture's description (and its stack
 members'), but only over an empty description, a camera or app placeholder, or the text this machinery wrote last; a
 person's text is never replaced. The whole record goes into the picture's key-value metadata under `cimx.describe`.
+
+`cimx describe --levels` is the pass for pictures described before a level was declared: it asks only for the level
+values such a picture still lacks (no value of the kind but its catch-all), from the closed lists, with a short question
+and a few tokens of answer, so a call costs a fraction of a description. It uses the same meter, ceiling and endpoints;
+it writes only the level tags, leaves the picture's description and record alone, and keeps its own ledger
+(`levels.json` in `DIR`): a picture answered for is not asked again, whatever the answer was. The keeper runs it after
+each describing pass, while the day's meter has room. A dry run lists the pictures waiting and the estimate of each.
 
 Two seams are declared data, so the order of classifying and describing can change without code: a picture's
 category is an input (the owner's own top folder tag; else the tag the keeper's free steps give it, from a source
@@ -337,7 +350,7 @@ cimx apply -d layout.toml --apply       # create them; running it again creates 
 cimx keep -d layout.toml                # one pass of the keeper (adds tags only)
 cimx keep -d layout.toml --serve --describe DIR   # the helper; each keeper pass followed by a describing pass
 cimx stack -d layout.toml [--apply]     # the stacks the rules would make (dry run), or make them
-cimx describe -d layout.toml --state DIR [--limit N] [--spread | --ids FILE] [--preview | --apply]   # plan, preview, or describe
+cimx describe -d layout.toml --state DIR [--limit N] [--spread | --ids FILE | --levels] [--preview | --apply]   # plan, preview, or describe
 cimx names -d layout.toml --state DIR [--apply]                   # names composed again from stored parts
 cimx names -d layout.toml --state DIR --files [--apply]           # machine-named files renamed to their names
 cimx name -d layout.toml <asset id> <new name> --state DIR [--apply]   # rename one picture for real

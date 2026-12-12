@@ -79,6 +79,10 @@ enum Command {
         /// Take exactly the pictures whose ids this file lists, one per line, in that order.
         #[arg(long, conflicts_with = "spread")]
         ids: Option<PathBuf>,
+        /// Only ask for the level values (theme, occasion, ...) that pictures described before are still missing,
+        /// from the closed lists: cheaper than a description, the same meter and ceiling, nothing else written.
+        #[arg(long, conflicts_with_all = ["spread", "ids"])]
+        levels: bool,
         #[arg(long)]
         apply: bool,
     },
@@ -246,7 +250,7 @@ fn run(cli: Cli) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     match cli.command {
         Command::Check { .. } | Command::Status { .. } => unreachable!("answered above"),
-        Command::Describe { state, limit, preview, spread, ids, apply } => {
+        Command::Describe { state, limit, preview, spread, ids, levels, apply } => {
             let endpoints = endpoints(&declaration);
             if (apply || preview) && endpoints.first().is_none() {
                 bail!("no declared endpoint is configured (the hosted one needs CLOUDFLARE_ACCOUNT_ID and WORKERS_AI_TOKEN)");
@@ -263,7 +267,11 @@ fn run(cli: Cli) -> Result<()> {
                 None => Vec::new(),
             };
             let selection = cimx::describe::Selection { limit: if ids.is_empty() { limit } else { ids.len() }, spread, ids };
-            let done = runtime.block_on(cimx::describe::run(&client, &declaration, &state, &selection, &endpoints, mode))?;
+            let done = if levels {
+                runtime.block_on(cimx::describe::levels_run(&client, &declaration, &state, limit, &endpoints, mode))?
+            } else {
+                runtime.block_on(cimx::describe::run(&client, &declaration, &state, &selection, &endpoints, mode))?
+            };
             println!("{}", serde_json::to_string_pretty(&done)?);
             if !apply {
                 eprintln!("{}", if preview { "preview: model calls under the meter, nothing written to the Gallery" } else { "dry run: no model call, nothing written" });

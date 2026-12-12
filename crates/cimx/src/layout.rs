@@ -341,7 +341,10 @@ pub fn is_source(declaration: &Declaration, album: &AlbumInfo) -> bool {
 fn skeleton(declaration: &Declaration, folder: &TopFolder, after: Option<usize>, path: Vec<String>, listings: &mut HashMap<Vec<String>, Listing>) {
     let children: Vec<(usize, &String)> =
         folder.next_levels(after).flat_map(|level| declaration.kinds[&folder.levels[level]].tags.iter().map(move |value| (level, value))).collect();
-    listings.insert(path.clone(), Listing { folders: children.iter().map(|(_, value)| reserved(tag_key(value), value)).collect(), assets: Vec::new() });
+    listings.insert(
+        path.clone(),
+        Listing { folders: children.iter().map(|(_, value)| reserved(tag_key(value), declaration.shown_name(value))).collect(), assets: Vec::new() },
+    );
     for (level, value) in children {
         let mut child = path.clone();
         child.push(tag_key(value));
@@ -552,6 +555,7 @@ pub fn shown_path(declaration: &Declaration, path: &[String]) -> String {
     path.iter()
         .map(|part| match part.split_once(':') {
             Some(("f", name)) => declaration.folders.iter().find(|folder| folder.name == name).map_or(name, |folder| folder.name.as_str()),
+            Some(("t", tag)) => declaration.shown_name(tag),
             Some((_, rest)) => rest,
             None => part.as_str(),
         })
@@ -641,6 +645,22 @@ mod tests {
 
     fn folder_names(layout: &Layout, parts: &[&str]) -> Vec<String> {
         layout.listings[&path(parts)].folders.iter().map(|folder| folder.name.clone()).collect()
+    }
+
+    #[test]
+    fn a_value_with_a_name_of_its_own_shows_that_name_and_keeps_its_tag_in_the_key() {
+        let declaration = Declaration::parse(
+            "[kinds.theme]\ntags = [\"food\", \"other_theme\"]\ncatchall = \"other_theme\"\n[kinds.theme.names]\nother_theme = \"other\"\n\
+[kinds.occasion]\ntags = [\"dining\", \"other_occasion\"]\n[kinds.occasion.names]\ndining = \"food\"\nother_occasion = \"other\"\n\
+[[folders]]\nname = \"photos\"\nlevels = [\"theme\"]\n[[folders]]\nname = \"ephemera\"\nlevels = [\"occasion\"]\n",
+        )
+        .unwrap();
+        let layout = build(&declaration, &library(vec![picture("a", 1, &["photos", "other_theme"]), picture("b", 2, &["ephemera", "dining"])], Vec::new()));
+        assert_eq!(folder_names(&layout, &["f:photos"]), ["food", "other"]);
+        assert_eq!(folder_names(&layout, &["f:ephemera"]), ["food", "other"]);
+        assert_eq!(assets_at(&layout, &["f:photos", "t:other_theme"]), ["a"]);
+        assert_eq!(assets_at(&layout, &["f:ephemera", "t:dining"]), ["b"]);
+        assert_eq!(shown_path(&declaration, &path(&["f:ephemera", "t:dining"])), "ephemera/food");
     }
 
     #[test]

@@ -460,6 +460,11 @@ pub enum Derive {
 #[serde(deny_unknown_fields)]
 pub struct Kind {
     pub tags: Vec<String>,
+    /// The name a value's folder shows, where it is not the tag itself (per tag): a tag means one thing in the whole
+    /// declaration, a folder name only has to be unique among its siblings, so two kinds may both show `other` or
+    /// `food` while their tags (`other_theme`, `dining`) stay apart.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub names: BTreeMap<String, String>,
     /// Where the value can be read from the picture itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derive: Option<Derive>,
@@ -471,6 +476,18 @@ pub struct Kind {
     /// again when a specific value arrives, so it is never sticky.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catchall: Option<String>,
+}
+
+impl Kind {
+    /// The name the folder of the value `tag` shows: its declared name, else the tag.
+    pub fn shown<'a>(&'a self, tag: &'a str) -> &'a str {
+        self.names.get(tag).map_or(tag, String::as_str)
+    }
+
+    /// The tag whose folder shows `name` (case ignored), if one does.
+    pub fn tag_shown_as(&self, name: &str) -> Option<&str> {
+        self.tags.iter().map(String::as_str).find(|tag| crate::case::same(self.shown(tag), name))
+    }
 }
 
 /// A folder at the root.
@@ -657,6 +674,18 @@ impl Declaration {
             if let Some(tag) = kind.catchall.as_ref().filter(|tag| !kind.tags.contains(tag)) {
                 return Err(bad(&format!("`catchall` names `{tag}`, which is not one of its tags")));
             }
+            if let Some(tag) = kind.names.keys().find(|tag| !kind.tags.contains(tag)) {
+                return Err(bad(&format!("`names` names `{tag}`, which is not one of its tags")));
+            }
+            let mut shown: Vec<String> = Vec::new();
+            for tag in &kind.tags {
+                let name = kind.shown(tag);
+                check_name(name)?;
+                if shown.contains(&name.to_lowercase()) {
+                    return Err(bad(&format!("two of its values show the folder name `{name}`")));
+                }
+                shown.push(name.to_lowercase());
+            }
         }
         let mut folder_names: Vec<String> = Vec::new();
         for folder in &self.folders {
@@ -672,6 +701,18 @@ impl Declaration {
                 }
                 if folder.levels[..index].contains(kind) {
                     return Err(DeclarationError::KindTwice { folder: folder.name.clone(), kind: kind.clone() });
+                }
+            }
+            // With `skip`, a folder lists the values of every later level side by side: their shown names must differ.
+            if folder.gaps == GapMode::Skip {
+                let mut side_by_side: HashMap<String, String> = HashMap::new();
+                for kind in &folder.levels {
+                    for tag in &self.kinds[kind].tags {
+                        let name = self.kinds[kind].shown(tag).to_lowercase();
+                        if let Some(first) = side_by_side.insert(name.clone(), format!("`{tag}` of the kind `{kind}`")) {
+                            return Err(DeclarationError::Ambiguous { tag: name, first, second: format!("`{tag}` of the kind `{kind}`, side by side in the folder `{}`", folder.name) });
+                        }
+                    }
                 }
             }
         }
@@ -777,6 +818,12 @@ impl Declaration {
             for tag in kind.tags.iter_mut().filter(|tag| *tag == old) {
                 *tag = new.to_owned();
             }
+            if let Some(name) = kind.names.remove(old) {
+                kind.names.insert(new.to_owned(), name);
+            }
+            if kind.catchall.as_deref() == Some(old) {
+                kind.catchall = Some(new.to_owned());
+            }
         }
         for folder in renamed.folders.iter_mut().filter(|folder| folder.tag() == old) {
             folder.tag = Some(new.to_owned());
@@ -792,6 +839,12 @@ impl Declaration {
     /// The kind a tag belongs to, if it is a level's value.
     pub fn kind_of(&self, tag: &str) -> Option<&str> {
         self.kinds.iter().find(|(_, kind)| kind.tags.iter().any(|value| value == tag)).map(|(name, _)| name.as_str())
+    }
+
+    /// The name the folder of a level's value shows: its declared name, else the tag (also for a tag that is no
+    /// level's value).
+    pub fn shown_name<'a>(&'a self, tag: &'a str) -> &'a str {
+        self.kinds.values().find(|kind| kind.tags.iter().any(|value| value == tag)).map_or(tag, |kind| kind.shown(tag))
     }
 
     /// The skeleton: every folder the declaration makes, indented by depth, the kind of each level in brackets.
@@ -824,7 +877,9 @@ impl Declaration {
         for level in folder.next_levels(after) {
             let kind = &folder.levels[level];
             for tag in &self.kinds[kind].tags {
-                out.push_str(&format!("{}{tag}/  [{kind}]\n", "  ".repeat(depth)));
+                let shown = self.kinds[kind].shown(tag);
+                let said = if shown == tag { String::new() } else { format!(" (tag {tag})") };
+                out.push_str(&format!("{}{shown}/  [{kind}]{said}\n", "  ".repeat(depth)));
                 self.skeleton_levels(folder, Some(level), depth + 1, out);
             }
         }
@@ -976,6 +1031,40 @@ mod tests {
         assert!(matches!(refused(text), DeclarationError::Ambiguous { tag, .. } if tag == "x"));
         let twin = "[kinds.a]\ntags = [\"x\"]\n[kinds.b]\ntags = [\"X\"]\n[[folders]]\nname = \"f\"\n";
         assert!(matches!(refused(twin), DeclarationError::NotLowercase(tag, lowered) if tag == "X" && lowered == "x"));
+    }
+
+    const SHOWN: &str = "[kinds.theme]\ntags = [\"food\", \"other_theme\"]\ncatchall = \"other_theme\"\n[kinds.theme.names]\nother_theme = \"other\"\n\
+[kinds.occasion]\ntags = [\"dining\", \"other_occasion\"]\ncatchall = \"other_occasion\"\n[kinds.occasion.names]\ndining = \"food\"\nother_occasion = \"other\"\n\
+[[folders]]\nname = \"photos\"\nlevels = [\"theme\"]\n[[folders]]\nname = \"ephemera\"\nlevels = [\"occasion\"]\n";
+
+    #[test]
+    fn a_value_shows_a_name_of_its_own_while_its_tag_stays_one_thing() {
+        let declaration = Declaration::parse(SHOWN).unwrap();
+        assert_eq!(declaration.shown_name("other_theme"), "other");
+        assert_eq!(declaration.shown_name("other_occasion"), "other", "two kinds may show one name");
+        assert_eq!(declaration.shown_name("dining"), "food");
+        assert_eq!(declaration.shown_name("food"), "food", "a value without a name of its own shows its tag");
+        assert_eq!(declaration.shown_name("photos"), "photos", "no value, no change");
+        assert_eq!(declaration.kinds["occasion"].tag_shown_as("FOOD"), Some("dining"));
+        assert_eq!(declaration.kinds["theme"].tag_shown_as("dining"), None);
+        assert!(declaration.skeleton().contains("  other/  [theme] (tag other_theme)"));
+        assert_eq!(Declaration::parse(&declaration.to_toml()).unwrap(), declaration, "the names survive a write");
+        let renamed = declaration.renamed("other_theme", "misc_theme");
+        assert_eq!(renamed.shown_name("misc_theme"), "other");
+        assert_eq!(renamed.kinds["theme"].catchall.as_deref(), Some("misc_theme"));
+        // The tag of one kind is still no tag of another, whatever the folders show.
+        assert!(matches!(refused(&SHOWN.replace("dining", "food")), DeclarationError::Ambiguous { .. }));
+    }
+
+    #[test]
+    fn shown_names_that_clash_or_name_nothing_are_refused() {
+        let refusal = |text: &str| refused(text).to_string();
+        assert!(refusal(&SHOWN.replace("other_theme = \"other\"", "nothing = \"other\"")).contains("`nothing`, which is not one of its tags"));
+        assert!(refusal(&SHOWN.replace("other_theme = \"other\"", "other_theme = \"food\"")).contains("show the folder name `food`"), "two values of one kind");
+        assert!(matches!(refused(&SHOWN.replace("other_theme = \"other\"", "other_theme = \"Other\"")), DeclarationError::NotLowercase(..)));
+        // A folder that lists several kinds side by side cannot show one name twice.
+        let side_by_side = SHOWN.replace("name = \"ephemera\"\nlevels = [\"occasion\"]", "name = \"ephemera\"\nlevels = [\"occasion\", \"theme\"]\ngaps = \"skip\"");
+        assert!(matches!(refused(&side_by_side), DeclarationError::Ambiguous { .. }));
     }
 
     #[test]

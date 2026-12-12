@@ -1036,10 +1036,13 @@ impl Inner {
             return Ok(());
         }
         let value = last.strip_prefix("t:").ok_or(StoreError::NotHere)?;
+        // The folder's own name: a value with a name of its own keeps it (the declaration says it; a tag renamed in
+        // Immich would not change what the folder shows).
+        let shown = declaration.shown_name(value);
         if in_place {
-            return self.rename_tag(value, name).await;
+            return if shown == value { self.rename_tag(value, name).await } else if name == shown { Ok(()) } else { Err(StoreError::NotHere) };
         }
-        if name != value {
+        if name != shown {
             return Err(StoreError::NotHere);
         }
         let target: Vec<String> = [parent, &[tag_key(value)][..]].concat();
