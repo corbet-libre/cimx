@@ -18,7 +18,7 @@ checks = ["test"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
-# The contract tests against a disposable Gallery on the runner's host (infra hosts/nixnas-cimxtest.nix: socket-activated
+# The contract tests against a disposable Gallery on the runner's host (the runner host's test unit: socket-activated
 # on 127.0.0.1:2283, gone ten idle minutes after the run). By hand: they write to that server, never to a real one.
 [checks.contract]
 kind = "commands"
