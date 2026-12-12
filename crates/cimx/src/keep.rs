@@ -350,9 +350,9 @@ album = "Recents"
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        // Nothing answers on port 9: the passes fail at once, which the helper logs and survives.
+        // Nothing answers on port 9: the passes (the case guard among them) fail at once, which the helper logs and survives.
         let client = immich_api::Client::new("http://127.0.0.1:9", None, "cimx-tests").unwrap();
-        let helper = tokio::spawn(serve(listener, client, Declaration::parse(DECLARATION).unwrap(), std::time::Duration::from_millis(300), None, None));
+        let helper = tokio::spawn(serve(listener, client, Declaration::parse(DECLARATION).unwrap(), std::time::Duration::from_millis(300), None, None, true));
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         stream.write_all(b"POST / HTTP/1.1\r\nHost: keeper\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
         let mut answer = String::new();
@@ -385,7 +385,7 @@ album = "Recents"
             .with_retry_policy(immich_api::RetryPolicy { max_retries: 0, ..immich_api::RetryPolicy::default() });
         let endpoints = crate::describe::Endpoints { order: Vec::new(), local: None, workers: None };
         let describer = std::sync::Arc::new(Describer { state: describing.clone(), endpoints });
-        let helper = tokio::spawn(serve(listener, client, Declaration::parse(DECLARATION).unwrap(), std::time::Duration::from_millis(300), Some(describer), Some(renames)));
+        let helper = tokio::spawn(serve(listener, client, Declaration::parse(DECLARATION).unwrap(), std::time::Duration::from_millis(300), Some(describer), Some(renames), false));
         tokio::time::timeout(std::time::Duration::from_secs(60), helper).await.expect("it ends once idle").unwrap();
         let text = std::fs::read_to_string(describing.join("cimx.prom")).expect("the pass wrote its state");
         for sample in ["cimx_describe_units_used 42", "cimx_describe_units_ceiling 2000", "cimx_renames_in_flight 1"] {
@@ -471,6 +471,7 @@ pub async fn serve(
     idle: std::time::Duration,
     describer: Option<std::sync::Arc<Describer>>,
     renames: Option<std::path::PathBuf>,
+    case: bool,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let wanted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -487,6 +488,12 @@ pub async fn serve(
                             Ok(new_id) => log::info!("rename resumed: {} -> {new_id} ({})", journal.old_id, journal.new_name),
                             Err(error) => log::warn!("rename of {} not finished: {error}", journal.old_id),
                         }
+                    }
+                }
+                if case {
+                    match crate::case::guard(&client).await {
+                        Ok(lines) => lines.iter().for_each(|line| log::info!("case: {line}")),
+                        Err(error) => log::warn!("case pass failed: {error}"),
                     }
                 }
                 match pass(&client, &declaration, true).await {

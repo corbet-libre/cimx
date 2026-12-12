@@ -135,10 +135,13 @@ fn count(pictures: usize) -> String {
     if pictures == 1 { "1 picture".to_owned() } else { format!("{pictures} pictures") }
 }
 
-/// What lowering every name takes: per group of names that are one name, the one kept (the one already in lower case,
-/// else the oldest) is renamed if it must be, and every twin is merged into it. A twin that cannot be merged without
-/// loss (a shared or foreign album, a tag with tags below it) is left for a person. Renames come last, so a kept tag or
-/// album is renamed after its twins are gone.
+/// What lowering every name takes: per group of names that are one name, the one kept is renamed if it must be, and
+/// every twin is merged into it. The tag kept is the one already in lower case, else the oldest. The album kept is one
+/// not shared and NOT in lower case, oldest first: a phone's album sync creates its album under the phone's own name (`Screenshots`)
+/// and from then on finds it by its id, by its exact name only when that link is gone, so deleting the phone's album
+/// would make the phone create it again under its own case, while renaming it keeps the link. Our own tools find
+/// albums by name without case. A twin that cannot be merged without loss (a shared or foreign album, a tag with tags
+/// below it) is left for a person. Renames come last, so a kept tag or album is renamed after its twins are gone.
 pub fn plan(tags: &[TagFacts], albums: &[AlbumFacts]) -> Vec<Step> {
     let mut merges = Vec::new();
     let mut renames = Vec::new();
@@ -169,7 +172,7 @@ pub fn plan(tags: &[TagFacts], albums: &[AlbumFacts]) -> Vec<Step> {
         renames.push(Step::Refused { kind: "album".into(), name: album.name.clone(), reason: "another account owns it: only its owner can rename it".into() });
     }
     for (wanted, mut group) in album_groups {
-        group.sort_by(|left, right| (left.name != wanted, left.created_at, &left.id).cmp(&(right.name != wanted, right.created_at, &right.id)));
+        group.sort_by(|left, right| (left.shared, left.name == wanted, left.created_at, &left.id).cmp(&(right.shared, right.name == wanted, right.created_at, &right.id)));
         let kept = group[0];
         for twin in &group[1..] {
             if twin.shared {
@@ -192,6 +195,46 @@ pub fn plan(tags: &[TagFacts], albums: &[AlbumFacts]) -> Vec<Step> {
     }
     merges.extend(renames);
     merges
+}
+
+/// Narrow a run to the named albums (compared without case, so `Screenshots` also takes its twin `screenshots`). No
+/// tag is touched in a narrowed run. An empty list leaves everything in.
+pub fn restrict(tags: &mut Vec<TagFacts>, albums: &mut Vec<AlbumFacts>, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let wanted: BTreeSet<String> = names.iter().map(|name| lower(name)).collect();
+    tags.clear();
+    albums.retain(|album| wanted.contains(&lower(&album.name)));
+}
+
+/// What a guard pass must look at: whether any tag name is not in lower case, and the names of the own albums that
+/// are not. Both empty: nothing to do, and the pass costs two listings.
+pub fn upper_case_names<'a>(tag_names: impl IntoIterator<Item = &'a str>, own_album_names: impl IntoIterator<Item = &'a str>) -> (bool, Vec<String>) {
+    let tags = tag_names.into_iter().any(|name| name != lower(name));
+    let albums = own_album_names.into_iter().filter(|name| *name != lower(name)).map(str::to_owned).collect();
+    (tags, albums)
+}
+
+/// The standing guard, run in the keeper's pass that an event woke: when a tag or an own album came in upper case
+/// (a phone's album sync, an upload that made a tag), lower it and merge its twins, as `cimx case --apply` does;
+/// otherwise only the tags and albums are listed. Returns the step lines, without the ones left for a person.
+pub async fn guard(client: &Client) -> anyhow::Result<Vec<String>> {
+    let me = client.me().await.ok().map(|me| me.id);
+    let all_tags = client.tags().await?;
+    let all_albums = client.albums().await?;
+    let own = all_albums.iter().filter(|album| !matches!((album.owner(), &me), (Some(owner), Some(me)) if owner.id != *me));
+    let (tags_upper, names) = upper_case_names(all_tags.iter().map(|tag| tag.name.as_str()), own.map(|album| album.name.as_str()));
+    if !tags_upper && names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut tags, mut albums) = read(client).await?;
+    if !tags_upper {
+        tags.clear();
+    }
+    albums.retain(|album| names.iter().any(|name| same(name, &album.name)));
+    let lines = apply(client, &plan(&tags, &albums)).await;
+    Ok(lines.into_iter().filter(|line| !line.ends_with("\tleft")).collect())
 }
 
 /// Read every tag and album of the account with their pictures (timeline and archive), for [`plan`].
@@ -307,27 +350,46 @@ mod tests {
     }
 
     #[test]
-    fn a_twin_is_merged_into_the_lower_case_one_and_a_lone_upper_case_name_is_renamed() {
+    fn a_tag_twin_is_merged_into_the_lower_case_one_an_album_twin_into_the_phones_and_a_lone_upper_case_name_is_renamed() {
         let steps = plan(
             &[tag("t1", "Screenshots", 1, &["a", "b"]), tag("t2", "screenshots", 2, &["b", "c"]), tag("t3", "Travel", 1, &["d"]), tag("t4", "2026", 1, &["e"])],
-            &[album("a1", "Screenshots", 1, &["a", "b"]), album("a2", "screenshots", 3, &["c"]), album("a3", "Recently Saved", 1, &["x"]), album("a4", "trip", 1, &[])],
+            &[album("a1", "Screenshots", 3, &["a", "b"]), album("a2", "screenshots", 1, &["b", "c"]), album("a3", "Recently Saved", 1, &["x"]), album("a4", "trip", 1, &[])],
         );
         assert_eq!(
             steps,
             [
                 Step::MergeTag { id: "t1".into(), from: "Screenshots".into(), into_id: "t2".into(), into: "screenshots".into(), pictures: vec!["a".into()] },
                 Step::MergeAlbum {
-                    id: "a1".into(),
-                    from: "Screenshots".into(),
-                    into_id: "a2".into(),
-                    into: "screenshots".into(),
-                    pictures: vec!["a".into(), "b".into()],
+                    id: "a2".into(),
+                    from: "screenshots".into(),
+                    into_id: "a1".into(),
+                    into: "Screenshots".into(),
+                    pictures: vec!["c".into()],
                     description: String::new()
                 },
                 Step::RenameTag { id: "t3".into(), from: "Travel".into(), to: "travel".into(), pictures: 1 },
                 Step::RenameAlbum { id: "a3".into(), from: "Recently Saved".into(), to: "recently saved".into(), pictures: 1 },
+                Step::RenameAlbum { id: "a1".into(), from: "Screenshots".into(), to: "screenshots".into(), pictures: 2 },
             ]
         );
+    }
+
+    #[test]
+    fn a_run_narrowed_to_albums_takes_their_twins_and_no_tag() {
+        let mut tags = vec![tag("t", "Travel", 1, &[])];
+        let mut albums = vec![album("a", "Screenshots", 1, &[]), album("b", "screenshots", 2, &[]), album("c", "Recents", 1, &[])];
+        restrict(&mut tags, &mut albums, &["SCREENSHOTS".to_owned()]);
+        assert!(tags.is_empty());
+        assert_eq!(albums.iter().map(|album| album.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        let mut all = vec![album("c", "Recents", 1, &[])];
+        restrict(&mut tags, &mut all, &[]);
+        assert_eq!(all.len(), 1, "no names: everything stays in");
+    }
+
+    #[test]
+    fn the_guard_looks_only_at_names_not_in_lower_case() {
+        assert_eq!(upper_case_names(["photos", "2026"], ["screenshots", "trip"]), (false, vec![]));
+        assert_eq!(upper_case_names(["photos", "Travel"], ["Screenshots", "screenshots", "Recents"]), (true, vec!["Screenshots".to_owned(), "Recents".to_owned()]));
     }
 
     #[test]

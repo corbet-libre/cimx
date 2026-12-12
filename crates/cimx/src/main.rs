@@ -130,6 +130,10 @@ enum Command {
         /// With --serve: rename pictures for real on `POST /rename`, journalled in this state folder.
         #[arg(long, requires = "serve")]
         renames: Option<PathBuf>,
+        /// With --serve: each pass first lowers a tag or album name that came in upper case and merges its case twins
+        /// (as `cimx case --apply`), so a phone's new album is lowered by the event that brought it.
+        #[arg(long, requires = "serve")]
+        case: bool,
     },
     /// Give a picture a new name for real: it is deleted for good and uploaded again under the name, with everything
     /// attached carried over and compared; refused when something would be lost. A dry run says whether it may be
@@ -188,12 +192,16 @@ enum Command {
         apply: bool,
     },
     /// Lower the Gallery's tag and album names: rename each name that is not in lower case, and merge the twins that
-    /// differ only by case into one (the lower-case one, else the oldest; a twin is deleted only after its pictures
-    /// are in the one kept). What cannot be merged without loss (a shared or foreign album, a tag with tags below it)
-    /// is listed and left. A dry run unless --apply is given; safe to run again.
+    /// differ only by case into one (a tag into the lower-case one, an album into the one a phone made, which keeps
+    /// the phone's link; a twin is deleted only after its pictures are in the one kept). What cannot be merged without
+    /// loss (a shared or foreign album, a tag with tags below it) is listed and left. A dry run unless --apply is
+    /// given; safe to run again.
     Case {
         #[arg(long)]
         apply: bool,
+        /// Only this album and its case twins (repeatable); no tag is touched then.
+        #[arg(long = "album", value_name = "NAME")]
+        albums: Vec<String>,
     },
 }
 
@@ -352,7 +360,7 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Command::Keep { serve, dry_run, listen, idle, describe, renames } => {
+        Command::Keep { serve, dry_run, listen, idle, describe, renames, case } => {
             if !serve {
                 let done = runtime.block_on(cimx::keep::pass(&client, &declaration, !dry_run))?;
                 println!("{}", serde_json::to_string_pretty(&done)?);
@@ -377,7 +385,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             runtime.block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener)?;
-                cimx::keep::serve(listener, client.clone(), declaration.clone(), std::time::Duration::from_secs(idle), describer, renames).await;
+                cimx::keep::serve(listener, client.clone(), declaration.clone(), std::time::Duration::from_secs(idle), describer, renames, case).await;
                 Ok::<_, anyhow::Error>(())
             })?;
         }
@@ -477,8 +485,9 @@ fn run(cli: Cli) -> Result<()> {
                 eprintln!("dry run; --apply to do it");
             }
         }
-        Command::Case { apply } => {
-            let (tags, albums) = runtime.block_on(cimx::case::read(&client))?;
+        Command::Case { apply, albums: only } => {
+            let (mut tags, mut albums) = runtime.block_on(cimx::case::read(&client))?;
+            cimx::case::restrict(&mut tags, &mut albums, &only);
             let steps = cimx::case::plan(&tags, &albums);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&steps)?);

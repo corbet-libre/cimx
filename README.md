@@ -87,7 +87,8 @@ How tags become the tree:
 
 ### The keeper: tags for what the tree cannot place yet
 
-`cimx keep` reads the whole library and adds tags (never removes one, never deletes):
+`cimx keep` reads the whole library and adds tags (never removes one, never deletes; the one exception is the
+helper's `--case`, below):
 
 - a picture in a declared source album (a phone's system album: its camera roll, its screenshots, a messenger's
   album) gets what that album signals, first and whatever the file's metadata says: a category (a top folder's tag)
@@ -146,6 +147,9 @@ pass is followed by a describing pass: when the day's meter has room, every wait
 classifier first for what the free steps do not settle, until the day's ceiling; a picture whose preview the Gallery
 has not made yet waits for a later pass. There is no timer: the helper is woken by the Gallery's events only, so a day
 without any event leaves the backlog waiting until the next one (a one-off request to the socket starts a pass).
+With `--case` each pass first does what `cimx case --apply` does for the names that came in upper case since (a
+phone's album sync creating `Screenshots` beside `screenshots`, see "Names are lower case"), on the same event and
+with no timer of its own.
 `cimx apply --keeper URL [--apply]` declares the Gallery's own workflows that wake it: one webhook step on
 `AssetCreate` and one on `AssetMetadataExtraction` (when the picture's date and camera are known), named
 `cimx keeper (<trigger>)`.
@@ -416,12 +420,17 @@ Recordings` to `screenshots` (Windows' Snipping Tool, GNOME and KDE screen captu
 Windows' `Saved Pictures`, is refused at the root.
 
 Names the Gallery already holds in upper case are lowered by `cimx case`: a dry run unless `--apply` is given, it
-prints one line per step. A name with no twin is renamed. Twins that differ only by case are merged into one: the one
-already in lower case is kept (else the oldest, renamed after the merge), the twin's pictures get its tag or join its
-album, and only then is the twin deleted (an album's pictures stay). What cannot be merged without loss is listed and
-left for a person: an album that is shared or has a share link, one another account owns, a tag with tags below it.
-A twin album's description is dropped, and the dry run shows it. The phone's album sync may bring an upper-case album
-back; running `cimx case --apply` again merges it, so it is safe to run on a timer.
+prints one line per step; `--album <name>` (repeatable) narrows it to those albums and their twins and touches no tag.
+A name with no twin is renamed. Twins that differ only by case are merged into one, and the one kept is renamed after
+the merge: of tags the one already in lower case (else the oldest), of albums the one not in lower case (oldest
+first). The reason is Immich's mobile app: its album sync creates the server album under the phone's
+own name (`Screenshots`), remembers its id and finds it again by that id, and by the exact name only once the link is
+gone; renaming the phone's album keeps the link, deleting it makes the phone create it again. The twin's pictures get
+the kept tag or join the kept album, and only then is the twin deleted (an album's pictures stay). What cannot be
+merged without loss is listed and left for a person: an album that is shared or has a share link, one another account
+owns, a tag with tags below it. A twin album's description is dropped, and the dry run shows it. Running it again is
+safe. The keeper does the same by itself when served with `--case`: every pass an event wakes first lowers a tag or
+album that came in upper case and merges its twins; with nothing in upper case that costs two listings.
 
 ### Reading the library
 

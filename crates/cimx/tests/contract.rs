@@ -387,7 +387,7 @@ async fn the_keepers_helper_describes_waiting_pictures_after_its_pass_and_never_
     let describer = std::sync::Arc::new(cimx::keep::Describer { state: state.clone(), endpoints });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(30), Some(describer), None));
+    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(30), Some(describer), None, false));
     let wake = || async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -681,7 +681,7 @@ async fn a_rename_is_refused_where_other_accounts_may_hold_marks_and_the_drive_r
     std::fs::create_dir_all(&helper_state).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(60), None, Some(helper_state.clone())));
+    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(60), None, Some(helper_state.clone()), false));
     let with = cimx::drive::extension(&file, client.clone(), &drive_state, Some(format!("http://{address}"))).unwrap();
     assert!(matches!(with.rename_file(&[], &picture, "another type.jpg").await, Err(StoreError::Refused(reason)) if reason.contains("file type")));
     with.rename_file(&[], &picture, &name).await.unwrap();
@@ -729,7 +729,7 @@ async fn the_helper_gives_machine_named_files_their_composed_names_and_never_ren
     let describer = std::sync::Arc::new(cimx::keep::Describer { state: state.clone(), endpoints });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(60), Some(describer), Some(state.clone())));
+    let helper = tokio::spawn(cimx::keep::serve(listener, client.clone(), declaration, std::time::Duration::from_secs(60), Some(describer), Some(state.clone()), false));
     let wake = || async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
