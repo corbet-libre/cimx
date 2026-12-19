@@ -76,7 +76,7 @@ jobs:
     # Qt 6 for KDE), so they are checked, and packaged as rpms, in the distribution they are developed against. The
     # KDE app uses Qt's private QML API, so its rpm is tied to this release's Qt and is rebuilt with it.
     runs-on: ubuntu-latest
-    container: fedora:44
+    container: fedora:46
     steps:
       - name: Build dependencies
         run: |
