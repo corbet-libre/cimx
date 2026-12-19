@@ -42,5 +42,5 @@ oslog = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-util"] }
 tempfile = "3"
 sha1 = "0.11"
-base64 = "0.22"
+base64 = "0.23"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
