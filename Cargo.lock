@@ -430,7 +430,7 @@ name = "cimx"
 version = "2.72.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "clap",
  "futures-util",
@@ -1698,7 +1698,7 @@ dependencies = [
 name = "immich-api"
 version = "2.72.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "futures-util",
@@ -1739,7 +1739,7 @@ dependencies = [
 name = "immich-mount-apple"
 version = "2.72.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "immich-api",
  "immich-mount-core",
@@ -1760,7 +1760,7 @@ dependencies = [
 name = "immich-mount-core"
 version = "2.72.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "futures-util",
  "getrandom 0.4.4",
