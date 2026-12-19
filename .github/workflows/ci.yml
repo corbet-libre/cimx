@@ -68,7 +68,7 @@ jobs:
     # The desktop apps need newer libraries than Ubuntu's (GTK 4.18, libadwaita 1.8 and blueprint-compiler for GNOME;
     # Qt 6 for KDE), so they are checked in the distribution they are developed against.
     runs-on: ubuntu-latest
-    container: fedora:44
+    container: fedora:46
     steps:
       - name: Build dependencies
         run: |
