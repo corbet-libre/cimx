@@ -974,9 +974,15 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
         if !levels.is_empty() {
             let mut plan = crate::layout::Plan::default();
             for tag in levels {
-                let ids = plan.tag.entry(tag).or_default();
-                ids.insert(asset.id.clone());
-                ids.extend(members.get(&asset.id).into_iter().flatten().cloned());
+                // A picture that has a specific value of the level already (given by hand) keeps that one alone.
+                let kind = declaration.kinds.values().find(|kind| kind.tags.contains(&tag));
+                let lacks = |id: &String| {
+                    !library.pictures.get(id).zip(kind).is_some_and(|(picture, kind)| picture.tags.iter().any(|has| kind.tags.contains(has) && kind.catchall.as_ref() != Some(has)))
+                };
+                let ids: BTreeSet<String> = std::iter::once(&asset.id).chain(members.get(&asset.id).into_iter().flatten()).filter(|id| lacks(id)).cloned().collect();
+                if !ids.is_empty() {
+                    plan.tag.insert(tag, ids);
+                }
             }
             crate::gallery::add_tags(client, &plan).await?;
         }
@@ -1556,5 +1562,67 @@ fields = { caption = "text", keywords = "phrases", level_occasion = "level" }
         let run = run(&client, &declaration, &state, &selection, &endpoints, Mode::Plan).await.unwrap();
         assert_eq!(run.items.iter().map(|item| (item.id.as_str(), item.status.as_str())).collect::<Vec<_>>(), [("clip", "not-sent")], "the one video that is shown, and no image");
         assert!(requests.lock().unwrap().iter().all(|line| !line.contains("/ocr")), "no text was asked for: {:?}", requests.lock().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod level_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn a_level_value_given_by_hand_is_not_joined_by_the_models() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let kept = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let kept = kept.clone();
+                tokio::spawn(async move {
+                    let mut got = Vec::new();
+                    let mut chunk = [0u8; 65536];
+                    loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        got.extend_from_slice(&chunk[..n]);
+                        if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&got[..end]).to_lowercase();
+                            let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                            if got.len() >= end + 4 + len { break; }
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&got).into_owned();
+                    let line = text.lines().next().unwrap_or_default().to_owned();
+                    let sent = text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned();
+                    let item = r#"{"id":"p1","originalFileName":"a.jpg","fileCreatedAt":"2026-03-09T10:00:00.000Z","localDateTime":"2026-03-09T10:00:00.000Z","type":"IMAGE","visibility":"timeline","isTrashed":false}"#;
+                    let tag = |id: &str| format!(r#"{{"id":"id-{id}","name":"{id}","value":"{id}","createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z"}}"#);
+                    let body = if line.contains("/model") {
+                        r#"{"choices":[{"message":{"content":"{\"caption\":\"a table\",\"keywords\":[\"a\",\"b\",\"c\"],\"level_theme\":\"things\"}"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#.to_owned()
+                    } else if line.contains("/search/metadata") && sent.contains("tagIds") && !sent.contains("id-photos") && !sent.contains("id-records") { r#"{"assets":{"items":[],"nextCursor":null}}"#.to_owned() }
+                    else if line.contains("/search/metadata") { format!(r#"{{"assets":{{"items":[{item}],"nextCursor":null}}}}"#) }
+                    else if line.starts_with("GET") && line.contains("/api/tags") { format!("[{},{},{},{}]", tag("photos"), tag("records"), tag("things"), tag("other")) }
+                    else if line.starts_with("GET") && line.contains("/api/assets/p1 ") { item.to_owned() }
+                    else if line.contains("/tags/assets") { r#"{"count":1}"#.to_owned() }
+                    else if line.starts_with("PUT") && line.contains("/api/assets/p1 ") { item.to_owned() }
+                    else { "[]".to_owned() };
+                    kept.lock().unwrap().push(format!("{line} | {sent}"));
+                    let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let declaration = Declaration::parse("[kinds.theme]\ntags = [\"records\", \"things\", \"other\"]\ncatchall = \"other\"\n[[folders]]\nname = \"photos\"\nlevels = [\"theme\"]\ncomplete = true\n[describe.profiles.photos]\nfields = { caption = \"text\", keywords = \"phrases\", level_theme = \"level\" }\nprompt = \"Describe it.\"\ntext_only_from = 0\n").unwrap();
+        let state = std::env::temp_dir().join(format!("cimx-level-test-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let endpoints = Endpoints { order: vec![Endpoint::Local], local: Some(crate::declaration::Local { url: format!("{server}/model"), model: "m".into() }), workers: None };
+        let client = immich_api::Client::new(&server, None, "test").unwrap();
+        run(&client, &declaration, &state, &Selection { limit: 5, ..Default::default() }, &endpoints, Mode::Apply).await.unwrap();
+        std::fs::remove_dir_all(&state).unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|line| line.contains("/model")), "the model was not asked: {seen:?}");
+        assert!(!seen.iter().any(|line| line.contains("/tags/assets") && line.contains("id-things")), "the model's value was put beside the one given by hand");
     }
 }
