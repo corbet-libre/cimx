@@ -9,14 +9,16 @@ set -euo pipefail
 : "${CIDR_RELEASE_VERSION:?run by cidr release build}"
 target=x86_64-unknown-linux-musl
 root=$(git rev-parse --show-toplevel)
-# The released version is the one the commit history gives (ci/version.sh). It needs the whole history, so a shallow
-# checkout cannot tell and is not held to it.
-if [ "$(git -C "$root" rev-parse --is-shallow-repository)" = false ]; then
-  [ "$(sh "$root/ci/version.sh")" = "$CIDR_RELEASE_VERSION" ] || {
-    echo "Cargo.toml says $CIDR_RELEASE_VERSION, the history says $(sh "$root/ci/version.sh"): stamp it (ci/version.sh --stamp) in a commit marked !no-release" >&2
-    exit 1
-  }
-fi
+# The released version is the one the commit history gives (ci/version.sh). It needs the whole history: a shallow
+# checkout counts from 1.0.0 and cannot tell, so no release is built there.
+[ "$(git -C "$root" rev-parse --is-shallow-repository)" = false ] || {
+  echo "this checkout is shallow: the version $CIDR_RELEASE_VERSION cannot be held against the history; a release needs the whole history" >&2
+  exit 1
+}
+[ "$(sh "$root/ci/version.sh")" = "$CIDR_RELEASE_VERSION" ] || {
+  echo "Cargo.toml says $CIDR_RELEASE_VERSION, the history says $(sh "$root/ci/version.sh"): stamp it (ci/version.sh --stamp) in a commit marked !no-release" >&2
+  exit 1
+}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 git -C "$root" archive HEAD | tar -x -C "$work"
