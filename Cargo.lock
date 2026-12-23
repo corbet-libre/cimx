@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "cimx"
-version = "2.72.0"
+version = "2.72.33"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "immich-api"
-version = "2.72.0"
+version = "2.72.33"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1714,7 +1714,7 @@ dependencies = [
 
 [[package]]
 name = "immich-mount"
-version = "2.72.0"
+version = "2.72.33"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1737,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "immich-mount-apple"
-version = "2.72.0"
+version = "2.72.33"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "immich-mount-core"
-version = "2.72.0"
+version = "2.72.33"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "immich-mount-desktop"
-version = "2.72.0"
+version = "2.72.33"
 dependencies = [
  "chrono",
  "immich-api",
@@ -1791,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "immich-mount-gnome"
-version = "2.72.0"
+version = "2.72.33"
 dependencies = [
  "gtk4",
  "immich-api",
@@ -1804,7 +1804,7 @@ dependencies = [
 
 [[package]]
 name = "immich-mount-kde"
-version = "2.72.0"
+version = "2.72.33"
 dependencies = [
  "cxx",
  "cxx-qt",
@@ -1820,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "immich-mount-linux"
-version = "2.72.0"
+version = "2.72.33"
 dependencies = [
  "chrono",
  "flate2",
