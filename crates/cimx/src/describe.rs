@@ -972,18 +972,7 @@ pub async fn run(client: &immich_api::Client, declaration: &Declaration, state: 
         // the catch-all it gave while the picture waited off again, where a specific value arrived.
         let levels = level_tags(declaration, &profile, record.answer.as_ref());
         if !levels.is_empty() {
-            let mut plan = crate::layout::Plan::default();
-            for tag in levels {
-                // A picture that has a specific value of the level already (given by hand) keeps that one alone.
-                let kind = declaration.kinds.values().find(|kind| kind.tags.contains(&tag));
-                let lacks = |id: &String| {
-                    !library.pictures.get(id).zip(kind).is_some_and(|(picture, kind)| picture.tags.iter().any(|has| kind.tags.contains(has) && kind.catchall.as_ref() != Some(has)))
-                };
-                let ids: BTreeSet<String> = std::iter::once(&asset.id).chain(members.get(&asset.id).into_iter().flatten()).filter(|id| lacks(id)).cloned().collect();
-                if !ids.is_empty() {
-                    plan.tag.insert(tag, ids);
-                }
-            }
+            let plan = level_plan(declaration, &library, levels, &asset.id, members.get(&asset.id));
             crate::gallery::add_tags(client, &plan).await?;
         }
         done.insert(asset.id.clone());
@@ -1165,12 +1154,7 @@ pub async fn levels_run(client: &immich_api::Client, declaration: &Declaration, 
         item.status = if mode == Mode::Preview { "previewed" } else { "ok" }.to_owned();
         item.parts = tags.iter().enumerate().map(|(index, tag)| (missing[index.min(missing.len() - 1)].clone(), tag.clone())).collect();
         if mode == Mode::Apply {
-            let mut plan = crate::layout::Plan::default();
-            for tag in tags {
-                let ids = plan.tag.entry(tag).or_default();
-                ids.insert(asset.id.clone());
-                ids.extend(members.get(&asset.id).into_iter().flatten().cloned());
-            }
+            let plan = level_plan(declaration, &library, tags, &asset.id, members.get(&asset.id));
             crate::gallery::add_tags(client, &plan).await?;
             asked.insert(asset.id.clone());
             crate::drive::write_durably(&levels_file(state), &serde_json::to_vec(&asked)?)?;
@@ -1178,6 +1162,23 @@ pub async fn levels_run(client: &immich_api::Client, declaration: &Declaration, 
         run.items.push(item);
     }
     Ok(run)
+}
+
+/// The level `tags` of a model's answer, put on the picture `id` and its stack's `members`. One of them that has a
+/// specific value of a tag's kind already (given by hand) keeps that one alone.
+fn level_plan(declaration: &Declaration, library: &crate::layout::Library, tags: Vec<String>, id: &str, members: Option<&Vec<String>>) -> crate::layout::Plan {
+    let mut plan = crate::layout::Plan::default();
+    for tag in tags {
+        let kind = declaration.kinds.values().find(|kind| kind.tags.contains(&tag));
+        let lacks = |id: &&str| {
+            !library.pictures.get(*id).zip(kind).is_some_and(|(picture, kind)| picture.tags.iter().any(|has| kind.tags.contains(has) && kind.catchall.as_ref() != Some(has)))
+        };
+        let ids: BTreeSet<String> = std::iter::once(id).chain(members.into_iter().flatten().map(String::as_str)).filter(lacks).map(str::to_owned).collect();
+        if !ids.is_empty() {
+            plan.tag.insert(tag, ids);
+        }
+    }
+    plan
 }
 
 /// Write the description where it may be written (the picture and its stack's members) and the record of each.
@@ -1571,11 +1572,14 @@ mod level_tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[tokio::test]
-    async fn a_level_value_given_by_hand_is_not_joined_by_the_models() {
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// A Gallery with the picture p1, and a model that answers every call with the theme `things`. With `stacked`, p1
+    /// leads a stack whose member p2 was given the theme `records` by hand. Returns its address and the requests it got.
+    async fn gallery(stacked: bool) -> (String, Seen) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Seen::default();
         let kept = seen.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -1597,16 +1601,32 @@ mod level_tests {
                     let line = text.lines().next().unwrap_or_default().to_owned();
                     let sent = text.split("\r\n\r\n").nth(1).unwrap_or_default().to_owned();
                     let item = r#"{"id":"p1","originalFileName":"a.jpg","fileCreatedAt":"2026-03-09T10:00:00.000Z","localDateTime":"2026-03-09T10:00:00.000Z","type":"IMAGE","visibility":"timeline","isTrashed":false}"#;
+                    let member = item.replace(r#""p1""#, r#""p2""#);
                     let tag = |id: &str| format!(r#"{{"id":"id-{id}","name":"{id}","value":"{id}","createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z"}}"#);
                     let body = if line.contains("/model") {
                         r#"{"choices":[{"message":{"content":"{\"caption\":\"a table\",\"keywords\":[\"a\",\"b\",\"c\"],\"level_theme\":\"things\"}"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#.to_owned()
-                    } else if line.contains("/search/metadata") && sent.contains("tagIds") && !sent.contains("id-photos") && !sent.contains("id-records") { r#"{"assets":{"items":[],"nextCursor":null}}"#.to_owned() }
-                    else if line.contains("/search/metadata") { format!(r#"{{"assets":{{"items":[{item}],"nextCursor":null}}}}"#) }
-                    else if line.starts_with("GET") && line.contains("/api/tags") { format!("[{},{},{},{}]", tag("photos"), tag("records"), tag("things"), tag("other")) }
-                    else if line.starts_with("GET") && line.contains("/api/assets/p1 ") { item.to_owned() }
-                    else if line.contains("/tags/assets") { r#"{"count":1}"#.to_owned() }
-                    else if line.starts_with("PUT") && line.contains("/api/assets/p1 ") { item.to_owned() }
-                    else { "[]".to_owned() };
+                    } else if line.contains("/search/metadata") {
+                        let every = !sent.contains("tagIds") || sent.contains("id-photos");
+                        let items = match (stacked, every, sent.contains("id-records")) {
+                            (false, true, _) | (false, _, true) => item.to_owned(),
+                            (true, true, _) => format!("{item},{member}"),
+                            (true, _, true) => member.clone(),
+                            _ => String::new(),
+                        };
+                        format!(r#"{{"assets":{{"items":[{items}],"nextCursor":null}}}}"#)
+                    } else if stacked && line.starts_with("GET") && line.contains("/api/stacks") {
+                        format!(r#"[{{"id":"s1","primaryAssetId":"p1","assets":[{item},{member}]}}]"#)
+                    } else if line.starts_with("GET") && line.contains("/api/tags") {
+                        format!("[{},{},{},{}]", tag("photos"), tag("records"), tag("things"), tag("other"))
+                    } else if line.starts_with("GET") && line.contains("/api/assets/p1 ") {
+                        item.to_owned()
+                    } else if line.contains("/tags/assets") {
+                        r#"{"count":1}"#.to_owned()
+                    } else if line.starts_with("PUT") && line.contains("/api/assets/p1 ") {
+                        item.to_owned()
+                    } else {
+                        "[]".to_owned()
+                    };
                     kept.lock().unwrap().push(format!("{line} | {sent}"));
                     let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     let _ = stream.write_all(answer.as_bytes()).await;
@@ -1614,15 +1634,46 @@ mod level_tests {
                 });
             }
         });
-        let declaration = Declaration::parse("[kinds.theme]\ntags = [\"records\", \"things\", \"other\"]\ncatchall = \"other\"\n[[folders]]\nname = \"photos\"\nlevels = [\"theme\"]\ncomplete = true\n[describe.profiles.photos]\nfields = { caption = \"text\", keywords = \"phrases\", level_theme = \"level\" }\nprompt = \"Describe it.\"\ntext_only_from = 0\n").unwrap();
-        let state = std::env::temp_dir().join(format!("cimx-level-test-{}", std::process::id()));
+        (server, seen)
+    }
+
+    fn declared() -> Declaration {
+        Declaration::parse("[kinds.theme]\ntags = [\"records\", \"things\", \"other\"]\ncatchall = \"other\"\n[[folders]]\nname = \"photos\"\nlevels = [\"theme\"]\ncomplete = true\n[describe.profiles.photos]\nfields = { caption = \"text\", keywords = \"phrases\", level_theme = \"level\" }\nprompt = \"Describe it.\"\ntext_only_from = 0\n").unwrap()
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let state = std::env::temp_dir().join(format!("cimx-level-test-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&state).unwrap();
-        let endpoints = Endpoints { order: vec![Endpoint::Local], local: Some(crate::declaration::Local { url: format!("{server}/model"), model: "m".into() }), workers: None };
+        state
+    }
+
+    fn local(server: &str) -> Endpoints {
+        Endpoints { order: vec![Endpoint::Local], local: Some(crate::declaration::Local { url: format!("{server}/model"), model: "m".into() }), workers: None }
+    }
+
+    #[tokio::test]
+    async fn a_level_value_given_by_hand_is_not_joined_by_the_models() {
+        let (server, seen) = gallery(false).await;
+        let state = scratch("described");
         let client = immich_api::Client::new(&server, None, "test").unwrap();
-        run(&client, &declaration, &state, &Selection { limit: 5, ..Default::default() }, &endpoints, Mode::Apply).await.unwrap();
+        run(&client, &declared(), &state, &Selection { limit: 5, ..Default::default() }, &local(&server), Mode::Apply).await.unwrap();
         std::fs::remove_dir_all(&state).unwrap();
         let seen = seen.lock().unwrap();
         assert!(seen.iter().any(|line| line.contains("/model")), "the model was not asked: {seen:?}");
         assert!(!seen.iter().any(|line| line.contains("/tags/assets") && line.contains("id-things")), "the model's value was put beside the one given by hand");
+    }
+
+    #[tokio::test]
+    async fn a_stack_member_keeps_the_level_value_given_by_hand_when_its_leader_is_asked() {
+        let (server, seen) = gallery(true).await;
+        let state = scratch("stacked");
+        std::fs::write(done_file(&state), r#"["p1"]"#).unwrap();
+        let client = immich_api::Client::new(&server, None, "test").unwrap();
+        levels_run(&client, &declared(), &state, 5, &local(&server), Mode::Apply).await.unwrap();
+        std::fs::remove_dir_all(&state).unwrap();
+        let seen = seen.lock().unwrap();
+        let things: Vec<&String> = seen.iter().filter(|line| line.contains("/tags/assets") && line.contains("id-things")).collect();
+        assert!(things.iter().any(|line| line.contains(r#""p1""#)), "the leader got no value: {seen:?}");
+        assert!(!things.iter().any(|line| line.contains(r#""p2""#)), "the member has two values: {things:?}");
     }
 }
