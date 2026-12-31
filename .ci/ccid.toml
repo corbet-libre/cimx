@@ -23,7 +23,9 @@ command = ["ccid:run-declared-checks"]
 [checks.contract]
 kind = "commands"
 cache = false
-commands = [["bash", ".ci/contract.sh"]]
+# The first command asks whether this machine is the one with the test Gallery. It also keeps the job there: a job that names systemctl is not
+# handed to another machine, and on 31 December 2026 this one was, and found no server.
+commands = [["systemctl", "--quiet", "is-active", "cimxtest.socket"], ["bash", ".ci/contract.sh"]]
 
 [jobs.contract]
 scheduler = "forgejo"
